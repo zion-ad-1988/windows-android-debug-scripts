@@ -231,14 +231,6 @@ function Get-LogDirectory {
     return $logDir
 }
 
-# ponytail: cmd /k stays so Ctrl+C still stops the visible log; each adb arg is quoted.
-function Start-VisibleLogcat([string]$WindowTitle, [string]$LogPath, [string[]]$AdbArgs, [string]$Banner = '') {
-    if (-not $Banner) { $Banner = '日志正在写入: ' + $LogPath }
-    $adb = (@('adb.exe') + @($AdbArgs | ForEach-Object { ConvertTo-CmdQuoted ([string]$_) })) -join ' '
-    $line = 'title ' + (ConvertTo-CmdQuoted $WindowTitle) + ' & echo ' + (ConvertTo-CmdQuoted $Banner) + ' & echo 按 Ctrl+C 停止日志采集... & ' + $adb + ' > ' + (ConvertTo-CmdQuoted $LogPath)
-    Start-Process cmd -ArgumentList '/k', $line
-}
-
 function ConvertTo-SortableOsVersion([string]$osText) {
     if ($osText -and $osText -match '^(\d+(?:\.\d+)*)') {
         $parts = $matches[1].Split('.')
@@ -2343,6 +2335,38 @@ if ($args -contains '-SelfCheck') {
             </Setter>
         </Style>
 
+        <!-- 日志采集中按钮（对应停止操作） -->
+        <Style x:Key="FlatStopCmdButton" TargetType="Button" BasedOn="{StaticResource FlatCmdButton}">
+            <Setter Property="Background" Value="{DynamicResource BrushDangerBg}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BrushDangerBg}"/>
+            <Setter Property="Foreground" Value="#FFFDF8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Name="border" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="5" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="border" Property="Background" Value="{DynamicResource BrushDangerHover}"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="{DynamicResource BrushDangerHover}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="border" Property="Background" Value="{DynamicResource BrushDangerBg}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="border" Property="BorderBrush" Value="{DynamicResource BrushTextPrimary}"/>
+                                <Setter TargetName="border" Property="BorderThickness" Value="2"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="border" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- 预设目标按钮（双行展示） -->
         <Style x:Key="PresetButton" TargetType="Button">
             <Setter Property="Height" Value="40"/>
@@ -2475,6 +2499,87 @@ if ($args -contains '-SelfCheck') {
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="border" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 日志区 Tab 控件与关闭按钮 -->
+        <Style x:Key="TabCloseButton" TargetType="Button">
+            <Setter Property="Width" Value="16"/>
+            <Setter Property="Height" Value="16"/>
+            <Setter Property="Margin" Value="6,0,-2,0"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextMuted}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Name="border" Background="{TemplateBinding Background}" CornerRadius="3">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-1,0,0"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="border" Property="Background" Value="{DynamicResource BrushDangerHover}"/>
+                                <Setter Property="Foreground" Value="#FFFDF8"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="{x:Type TabControl}">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type TabControl}">
+                        <Grid KeyboardNavigation.TabNavigation="Local">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <WrapPanel Grid.Row="0" IsItemsHost="True" Margin="0,0,0,6"/>
+                            <ContentPresenter Grid.Row="1" ContentSource="SelectedContent" SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="{x:Type TabItem}">
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextSecondary}"/>
+            <Setter Property="Background" Value="{DynamicResource BrushBtnBg}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BrushBorderSoft}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="Margin" Value="0,0,6,2"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type TabItem}">
+                        <Border Name="border" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="5" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter x:Name="ContentSite" ContentSource="Header" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="border" Property="Background" Value="{DynamicResource BrushBtnHoverBg}"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="{DynamicResource BrushSignal}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource BrushSignal}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="border" Property="Background" Value="{DynamicResource BrushItemSelectedBg}"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="{DynamicResource BrushSignal}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource BrushItemSelectedText}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -2692,7 +2797,7 @@ if ($args -contains '-SelfCheck') {
                         </Button>
                         <Button Grid.Column="1" Name="BtnPreset1" Style="{StaticResource PresetButton}" Margin="0" ToolTip="填入 com.one.bp_tracker">
                             <StackPanel>
-                                <TextBlock Text="血压计" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Name="TxtPresetTitle1" Text="血压计" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Name="TxtPresetPkg1" Text="com.one.bp_tracker" FontFamily="Consolas" FontSize="9" Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Button>
@@ -2716,7 +2821,7 @@ if ($args -contains '-SelfCheck') {
                         </Button>
                         <Button Grid.Column="1" Name="BtnPreset2" Style="{StaticResource PresetButton}" Margin="0" ToolTip="填入 com.smartreader.simple.pdf">
                             <StackPanel>
-                                <TextBlock Text="PDF 阅读器" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Name="TxtPresetTitle2" Text="PDF 阅读器" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Name="TxtPresetPkg2" Text="com.smartreader.simple.pdf" FontFamily="Consolas" FontSize="9" Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Button>
@@ -2740,7 +2845,7 @@ if ($args -contains '-SelfCheck') {
                         </Button>
                         <Button Grid.Column="1" Name="BtnPreset3" Style="{StaticResource PresetButton}" Margin="0" ToolTip="填入 com.smartbar.qrcreator">
                             <StackPanel>
-                                <TextBlock Text="橙色 QR" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Name="TxtPresetTitle3" Text="橙色 QR" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Name="TxtPresetPkg3" Text="com.smartbar.qrcreator" FontFamily="Consolas" FontSize="9" Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Button>
@@ -2764,7 +2869,7 @@ if ($args -contains '-SelfCheck') {
                         </Button>
                         <Button Grid.Column="1" Name="BtnPreset4" Style="{StaticResource PresetButton}" Margin="0" ToolTip="填入 com.quickscan.qrcode">
                             <StackPanel>
-                                <TextBlock Text="绿色 QR" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Name="TxtPresetTitle4" Text="绿色 QR" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Name="TxtPresetPkg4" Text="com.quickscan.qrcode" FontFamily="Consolas" FontSize="9" Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Button>
@@ -2788,7 +2893,7 @@ if ($args -contains '-SelfCheck') {
                         </Button>
                         <Button Grid.Column="1" Name="BtnPreset5" Style="{StaticResource PresetButton}" Margin="0" ToolTip="填入 com.simplescan.qrcode.purple">
                             <StackPanel>
-                                <TextBlock Text="紫色 QR" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Name="TxtPresetTitle5" Text="紫色 QR" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Name="TxtPresetPkg5" Text="com.simplescan.qrcode.purple" FontFamily="Consolas" FontSize="9" Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Button>
@@ -2812,7 +2917,7 @@ if ($args -contains '-SelfCheck') {
                         </Button>
                         <Button Grid.Column="1" Name="BtnPreset6" Style="{StaticResource PresetButton}" Margin="0" ToolTip="填入 com.easy.gallery.management">
                             <StackPanel>
-                                <TextBlock Text="图库" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Name="TxtPresetTitle6" Text="图库" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Name="TxtPresetPkg6" Text="com.easy.gallery.management" FontFamily="Consolas" FontSize="9" Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Button>
@@ -2972,16 +3077,16 @@ if ($args -contains '-SelfCheck') {
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <Button Grid.Column="0" Name="BtnAppLog" Style="{StaticResource FlatCmdButton}" Margin="0,2,3,2" ToolTip="采集目标应用的 PID 专属日志">
+                        <Button Grid.Column="0" Name="BtnAppLog" Style="{StaticResource FlatCmdButton}" Margin="0,2,3,2" ToolTip="采集目标应用的 PID 专属日志（无弹窗，状态输出至运行日志）">
                             <StackPanel Orientation="Horizontal">
                                 <Viewbox Width="13" Height="13" Margin="0,0,5,0"><Path Data="{StaticResource IcoFileText}" Style="{StaticResource IcoPath}"/></Viewbox>
-                                <TextBlock Text="应用日志"/>
+                                <TextBlock Name="TxtAppLogBtn" Text="应用日志"/>
                             </StackPanel>
                         </Button>
-                        <Button Grid.Column="1" Name="BtnGlobalLog" Style="{StaticResource FlatCmdButton}" Margin="3,2,0,2" ToolTip="采集系统全局 Logcat 日志">
+                        <Button Grid.Column="1" Name="BtnGlobalLog" Style="{StaticResource FlatCmdButton}" Margin="3,2,0,2" ToolTip="采集系统全局 Logcat 日志（无弹窗，状态输出至运行日志）">
                             <StackPanel Orientation="Horizontal">
                                 <Viewbox Width="13" Height="13" Margin="0,0,5,0"><Path Data="{StaticResource IcoGlobe}" Style="{StaticResource IcoPath}"/></Viewbox>
-                                <TextBlock Text="全局日志"/>
+                                <TextBlock Name="TxtGlobalLogBtn" Text="全局日志"/>
                             </StackPanel>
                         </Button>
                     </Grid>
@@ -3039,13 +3144,8 @@ if ($args -contains '-SelfCheck') {
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
-                <DockPanel Grid.Row="0" Margin="0,0,0,8">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border Width="4" Height="16" Background="{DynamicResource BrushSignal}" CornerRadius="2" Margin="0,0,8,0"/>
-                        <TextBlock Text="运行日志" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource BrushTextPrimary}" VerticalAlignment="Center"/>
-                        <TextBlock Text="操作结果与错误信息集中反馈" Style="{StaticResource SectionHint}" Margin="12,0,0,0" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right">
+                <DockPanel Grid.Row="0" Margin="0,0,0,8" LastChildFill="True">
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
                         <Button Name="BtnCopyLog" Style="{StaticResource HeaderThemeButton}" Height="30" Margin="0,0,8,0" ToolTip="复制全部运行日志">
                             <StackPanel Orientation="Horizontal">
                                 <Viewbox Width="13" Height="13" Margin="0,0,6,0"><Path Data="{StaticResource IcoCopy}" Style="{StaticResource IcoPath}"/></Viewbox>
@@ -3059,13 +3159,22 @@ if ($args -contains '-SelfCheck') {
                             </StackPanel>
                         </Button>
                     </StackPanel>
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                        <Border Width="4" Height="16" Background="{DynamicResource BrushSignal}" CornerRadius="2" Margin="0,0,8,0"/>
+                        <TextBlock Text="运行日志" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource BrushTextPrimary}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBlock Name="TxtLogHint" Text="操作结果与错误信息集中反馈" Style="{StaticResource SectionHint}" Margin="12,0,12,0" VerticalAlignment="Center" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
                 </DockPanel>
-                <Border Grid.Row="1" Background="{DynamicResource BrushTerminalBg}" BorderBrush="{DynamicResource BrushBorderSoft}" BorderThickness="1" CornerRadius="6">
-                    <TextBox Name="TxtLog" Background="Transparent" Foreground="{DynamicResource BrushTerminalText}"
-                             FontFamily="Cascadia Mono, Consolas" FontSize="11.5"
-                             BorderThickness="0" Padding="12,9" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
-                             IsReadOnly="True" AutomationProperties.Name="运行日志输出"/>
-                </Border>
+                <TabControl Name="TabLogs" Grid.Row="1">
+                    <TabItem Name="TabMainLog" Header="主日志">
+                        <Border Background="{DynamicResource BrushTerminalBg}" BorderBrush="{DynamicResource BrushBorderSoft}" BorderThickness="1" CornerRadius="6">
+                            <TextBox Name="TxtLog" Background="Transparent" Foreground="{DynamicResource BrushTerminalText}"
+                                     FontFamily="Cascadia Mono, Consolas" FontSize="11.5"
+                                     BorderThickness="0" Padding="12,9" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     IsReadOnly="True" AutomationProperties.Name="主日志输出"/>
+                        </Border>
+                    </TabItem>
+                </TabControl>
             </Grid>
         </Border>
     </Grid>
@@ -3131,13 +3240,22 @@ $txtEnableWirelessBtn = $window.FindName('TxtEnableWirelessBtn')
 $txtDeviceDate = $window.FindName('TxtDeviceDate')
 $txtDeviceTime = $window.FindName('TxtDeviceTime')
 $txtBrowserUrl = $window.FindName('TxtBrowserUrl')
+$txtAppLogBtn = $window.FindName('TxtAppLogBtn')
+$txtGlobalLogBtn = $window.FindName('TxtGlobalLogBtn')
+$txtLogHint = $window.FindName('TxtLogHint')
+$tabLogs = $window.FindName('TabLogs')
+$tabMainLog = $window.FindName('TabMainLog')
+if ($tabMainLog) {
+    $tabMainLog.Tag = @{ Key = 'Main'; TextBox = $txtLog }
+}
 $txtDeviceDate.Text = (Get-Date).ToString('yyyy-MM-dd')
 $txtDeviceTime.Text = (Get-Date).ToString('HH:mm')
 $script:isRefreshingDevices = $false
 $script:isWaitingAppLaunch = $false
 $script:isWindowClosing = $false
 $script:closeFlag = [hashtable]::Synchronized(@{ Value = $false })
-$script:presetLogSessions = @{}
+$script:logSessions = @{}
+$script:logTabs = @{}
 $script:isDevicePollBusy = $false
 $script:devicePollEpoch = 0
 $script:lastAdbDevicesSig = $null
@@ -3152,10 +3270,8 @@ $window.Add_Closing({
     if ($script:uiTimers) {
         foreach ($timer in @($script:uiTimers)) { $timer.Stop() }
     }
-    if ($script:presetLogSessions -and (Get-Command Stop-AppLogCapture -ErrorAction SilentlyContinue)) {
-        foreach ($idx in @($script:presetLogSessions.Keys)) {
-            Stop-AppLogCapture -PresetIndex ([int]$idx) -Silent
-        }
+    if ($script:logSessions -and (Get-Command Stop-AllLogSessionsOnClose -ErrorAction SilentlyContinue)) {
+        Stop-AllLogSessionsOnClose
     }
 })
 
@@ -3481,14 +3597,25 @@ function Refresh-ForegroundApp {
 }
 
 # 绑定事件
-$btnClearLog.Add_Click({ $txtLog.Clear() })
+function Get-ActiveLogTextBox {
+    if ($tabLogs -and $tabLogs.SelectedItem -and $tabLogs.SelectedItem.Tag -and $tabLogs.SelectedItem.Tag.TextBox) {
+        return $tabLogs.SelectedItem.Tag.TextBox
+    }
+    return $txtLog
+}
+
+$btnClearLog.Add_Click({
+    $box = Get-ActiveLogTextBox
+    if ($box) { $box.Clear() }
+})
 
 $btnCopyLog = $window.FindName('BtnCopyLog')
 if ($btnCopyLog) {
     $btnCopyLog.Add_Click({
-        if ($txtLog.Text) {
-            [System.Windows.Clipboard]::SetText($txtLog.Text)
-            Log '控制台日志已复制到系统剪贴板。'
+        $box = Get-ActiveLogTextBox
+        if ($box -and $box.Text) {
+            [System.Windows.Clipboard]::SetText($box.Text)
+            Log '当前标签页日志已复制到系统剪贴板。'
         }
     })
 }
@@ -3586,476 +3713,764 @@ function Get-AppRunningPid([string]$serial, [string]$pkg) {
     return (Find-PidFromAmsAndPs $ret2.Output $pkg)
 }
 
-function ConvertTo-PwshSingleQuoted([string]$text) {
-    if ($null -eq $text) { return "''" }
-    return "'" + ($text -replace "'", "''") + "'"
-}
-
-function New-AppLogFileInfo($dev, [string]$pkg) {
+function New-AppLogFileInfo($dev, [string]$pkg, [switch]$Global) {
     $timestamp = Get-Date -Format 'yyyyMMddHHmmss'
     $logDir = Get-LogDirectory
-    $ver = Get-AppVersion $dev.Serial $pkg
-    $fileName = $dev.Model + '-' + $dev.OS + '-' + $pkg + '-' + $ver + '-' + $timestamp + '.txt'
-    $logPath = Join-Path $logDir $fileName
-    $windowTitle = if ($dev.Model -and $dev.Model -ne 'unknown') { $dev.Model + ' - APP日志 [' + $pkg + ']' } else { $dev.Serial + ' - APP日志 [' + $pkg + ']' }
-    return [pscustomobject]@{
-        LogPath     = $logPath
-        WindowTitle = $windowTitle
+    $ver = if ($pkg) { Get-AppVersion $dev.Serial $pkg } else { 'unknown' }
+    $suffix = if ($Global) { '-logcat.txt' } else { '.txt' }
+    $fileName = $dev.Model + '-' + $dev.OS + '-' + $pkg + '-' + $ver + '-' + $timestamp + $suffix
+    return (Join-Path $logDir $fileName)
+}
+
+function Append-RawLogLine([string]$formattedLine, $targetBox = $null) {
+    if (-not $formattedLine) { return }
+    $box = if ($targetBox) { $targetBox } else { $txtLog }
+    if (-not $box) { return }
+    $box.AppendText($formattedLine + [Environment]::NewLine)
+    $box.ScrollToEnd()
+}
+
+function Set-ScriptTabStatusDot([string]$sessionKey, [string]$brushKey) {
+    if (-not $script:logTabs -or -not $script:logTabs.ContainsKey($sessionKey)) { return }
+    $entry = $script:logTabs[$sessionKey]
+    if ($entry -and $entry.Dot) {
+        $entry.Dot.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, $brushKey)
     }
 }
 
-function Open-LogcatWindow($info, [string]$pidText) {
-    $logInfo = New-AppLogFileInfo $info $info.Pkg
-    if ($info.Clear) { Invoke-Adb @('-s', $info.Serial, 'logcat', '-c') | Out-Null }
-    Start-VisibleLogcat -WindowTitle $logInfo.WindowTitle -LogPath $logInfo.LogPath -AdbArgs @('-s', $info.Serial, 'logcat', ('--pid=' + $pidText), '-v', 'time')
-    Log ('应用日志采集已在新窗口启动: ' + $logInfo.LogPath)
+function Close-ScriptLogTab([string]$sessionKey) {
+    if ($script:logSessions -and $script:logSessions.ContainsKey($sessionKey)) {
+        $script:logSessions[$sessionKey].RemoveTabOnComplete = $true
+        Stop-LogSession -SessionKey $sessionKey
+        return
+    }
+    if ($script:logTabs -and $script:logTabs.ContainsKey($sessionKey)) {
+        $entry = $script:logTabs[$sessionKey]
+        $script:logTabs.Remove($sessionKey)
+        if ($tabLogs -and $entry.Tab) {
+            [void]$tabLogs.Items.Remove($entry.Tab)
+            if (-not $tabLogs.SelectedItem -and $tabMainLog) {
+                $tabLogs.SelectedItem = $tabMainLog
+            }
+        }
+    }
 }
 
-function Stop-ProcessTreeById([int]$processId) {
-    if ($processId -le 0) { return }
-    try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = 'taskkill.exe'
-        $psi.Arguments = '/PID ' + $processId + ' /T /F'
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $killer = [System.Diagnostics.Process]::Start($psi)
-        if ($killer) {
-            $killer.WaitForExit(3000) | Out-Null
-            $killer.Dispose()
+function Ensure-ScriptLogTab([string]$sessionKey, [string]$tabTitle) {
+    if ($script:logTabs.ContainsKey($sessionKey)) {
+        $existing = $script:logTabs[$sessionKey]
+        if ($existing.TitleBlock) { $existing.TitleBlock.Text = $tabTitle }
+        Set-ScriptTabStatusDot -sessionKey $sessionKey -brushKey 'BrushGoBg'
+        if ($existing.TextBox -and $existing.TextBox.Text) {
+            Append-RawLogLine ('[' + (Get-Date -Format 'HH:mm:ss') + '] ────────── 开始新一轮日志采集 ──────────') $existing.TextBox
         }
-    } catch {}
-    try {
-        $targetProc = [System.Diagnostics.Process]::GetProcessById($processId)
-        if ($targetProc -and -not $targetProc.HasExited) {
-            $targetProc.Kill()
+        if ($tabLogs) { $tabLogs.SelectedItem = $existing.Tab }
+        return $existing
+    }
+
+    $tab = New-Object System.Windows.Controls.TabItem
+    $headerPanel = New-Object System.Windows.Controls.StackPanel
+    $headerPanel.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+
+    $dot = New-Object System.Windows.Shapes.Ellipse
+    $dot.Width = 7
+    $dot.Height = 7
+    $dot.Margin = [System.Windows.Thickness]::new(0, 0, 6, 0)
+    $dot.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $dot.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'BrushGoBg')
+
+    $titleTb = New-Object System.Windows.Controls.TextBlock
+    $titleTb.Text = $tabTitle
+    $titleTb.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+
+    $closeBtn = New-Object System.Windows.Controls.Button
+    $closeBtn.Content = '×'
+    $closeBtn.Tag = $sessionKey
+    $closeBtn.ToolTip = '关闭此日志标签页（若仍在运行则先停止）'
+    $closeStyle = $window.TryFindResource('TabCloseButton')
+    if ($closeStyle) { $closeBtn.Style = $closeStyle }
+    $closeBtn.Add_Click({
+        param($s, $e)
+        $e.Handled = $true
+        Close-ScriptLogTab ([string]$s.Tag)
+    })
+
+    [void]$headerPanel.Children.Add($dot)
+    [void]$headerPanel.Children.Add($titleTb)
+    [void]$headerPanel.Children.Add($closeBtn)
+    $tab.Header = $headerPanel
+
+    $border = New-Object System.Windows.Controls.Border
+    $border.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'BrushTerminalBg')
+    $border.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'BrushBorderSoft')
+    $border.BorderThickness = [System.Windows.Thickness]::new(1)
+    $border.CornerRadius = [System.Windows.CornerRadius]::new(6)
+
+    $box = New-Object System.Windows.Controls.TextBox
+    $box.Background = [System.Windows.Media.Brushes]::Transparent
+    $box.SetResourceReference([System.Windows.Controls.Control]::ForegroundProperty, 'BrushTerminalText')
+    $box.FontFamily = [System.Windows.Media.FontFamily]::new('Cascadia Mono, Consolas')
+    $box.FontSize = 11.5
+    $box.BorderThickness = [System.Windows.Thickness]::new(0)
+    $box.Padding = [System.Windows.Thickness]::new(12, 9, 12, 9)
+    $box.TextWrapping = [System.Windows.TextWrapping]::Wrap
+    $box.VerticalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Auto
+    $box.IsReadOnly = $true
+    $border.Child = $box
+    $tab.Content = $border
+
+    $entry = @{
+        Key        = $sessionKey
+        Tab        = $tab
+        TextBox    = $box
+        Dot        = $dot
+        TitleBlock = $titleTb
+        CloseBtn   = $closeBtn
+    }
+    $tab.Tag = $entry
+    $script:logTabs[$sessionKey] = $entry
+    if ($tabLogs) {
+        [void]$tabLogs.Items.Add($tab)
+        $tabLogs.SelectedItem = $tab
+    }
+    return $entry
+}
+
+function Drain-SessionLogQueue($session) {
+    if (-not $session -or -not $session.LogQueue) { return }
+    $targetBox = if ($session.TextBox) { $session.TextBox } else { $txtLog }
+    $msg = ''
+    while ($session.LogQueue.TryDequeue([ref]$msg)) {
+        Append-RawLogLine $msg $targetBox
+    }
+}
+
+function Update-LogHeaderHint {
+    if (-not $txtLogHint) { return }
+    if (-not $script:logSessions -or $script:logSessions.Count -eq 0) {
+        $txtLogHint.Text = '操作结果与错误信息集中反馈'
+        return
+    }
+    $parts = @()
+    foreach ($key in @($script:logSessions.Keys | Sort-Object)) {
+        $s = $script:logSessions[$key]
+        if (-not $s) { continue }
+        $lines = [int]$s.Stats.Lines
+        if ($s.Stats.AdbOffline) {
+            Set-ScriptTabStatusDot -sessionKey $key -brushKey 'BrushSignal'
+            $stateDesc = 'ADB重连中 · 已写入 ' + $lines + ' 行'
+        } else {
+            Set-ScriptTabStatusDot -sessionKey $key -brushKey 'BrushGoBg'
+            if ($s.Mode -eq 'Global') {
+                $stateDesc = '全局 · 已写入 ' + $lines + ' 行'
+            } elseif ($s.Stats.CurrentPid) {
+                $stateDesc = 'PID ' + $s.Stats.CurrentPid + ' · 已写入 ' + $lines + ' 行'
+            } else {
+                $stateDesc = '等待启动 · 已写入 ' + $lines + ' 行'
+            }
         }
-        if ($targetProc) { $targetProc.Dispose() }
-    } catch {}
+        $parts += ($s.TabTitle + ' (' + $stateDesc + ')')
+    }
+    $txtLogHint.Text = if ($parts.Count -gt 0) { '后台抓包中: ' + ($parts -join ' | ') } else { '操作结果与错误信息集中反馈' }
+}
+
+function Set-LogSessionButtonState([string]$sessionKey, [string]$targetLabel, [bool]$isCapturing, [string]$logPath = '', [bool]$enabled = $true) {
+    if ($sessionKey -match '^Preset(\d+)$') {
+        $idx = [int]$matches[1]
+        $btnLog = $window.FindName('BtnPresetLog' + $idx)
+        $txtLogBtn = $window.FindName('TxtPresetLog' + $idx)
+        if ($txtLogBtn) {
+            $txtLogBtn.Text = if ($isCapturing) { '停止抓包' } else { '抓包' }
+        }
+        if ($btnLog) {
+            $btnLog.IsEnabled = $enabled
+            $styleKey = if ($isCapturing) { 'PresetStopActionButton' } else { 'PresetActionButton' }
+            $styleObj = $window.TryFindResource($styleKey)
+            if ($styleObj) { $btnLog.Style = $styleObj }
+            $btnLog.ToolTip = if ($isCapturing) {
+                '点击停止抓包（日志: ' + $logPath + '）'
+            } else {
+                '切换为 ' + $targetLabel + ' 并开启后台实时抓包（支持重启续抓，无弹窗）'
+            }
+        }
+        return
+    }
+
+    if ($sessionKey -eq 'AppLog') {
+        if ($txtAppLogBtn) { $txtAppLogBtn.Text = if ($isCapturing) { '停止应用日志' } else { '应用日志' } }
+        if ($btnAppLog) {
+            $btnAppLog.IsEnabled = $enabled
+            $styleObj = $window.TryFindResource($(if ($isCapturing) { 'FlatStopCmdButton' } else { 'FlatCmdButton' }))
+            if ($styleObj) { $btnAppLog.Style = $styleObj }
+            $btnAppLog.ToolTip = if ($isCapturing) { '停止采集应用日志（日志: ' + $logPath + '）' } else { '采集目标应用的 PID 专属日志（无弹窗，状态输出至运行日志）' }
+        }
+        return
+    }
+
+    if ($sessionKey -eq 'GlobalLog') {
+        if ($txtGlobalLogBtn) { $txtGlobalLogBtn.Text = if ($isCapturing) { '停止全局日志' } else { '全局日志' } }
+        if ($btnGlobalLog) {
+            $btnGlobalLog.IsEnabled = $enabled
+            $styleObj = $window.TryFindResource($(if ($isCapturing) { 'FlatStopCmdButton' } else { 'FlatCmdButton' }))
+            if ($styleObj) { $btnGlobalLog.Style = $styleObj }
+            $btnGlobalLog.ToolTip = if ($isCapturing) { '停止采集全局日志（日志: ' + $logPath + '）' } else { '采集系统全局 Logcat 日志（无弹窗，状态输出至运行日志）' }
+        }
+    }
 }
 
 function Set-PresetLogButtonState([int]$presetIndex, [string]$pkg, [bool]$isCapturing, [string]$logPath = '') {
-    $btnLog = $window.FindName('BtnPresetLog' + $presetIndex)
-    $txtLogBtn = $window.FindName('TxtPresetLog' + $presetIndex)
-    if ($txtLogBtn) {
-        $txtLogBtn.Text = if ($isCapturing) { '停止抓包' } else { '抓包' }
-    }
-    if ($btnLog) {
-        $styleKey = if ($isCapturing) { 'PresetStopActionButton' } else { 'PresetActionButton' }
-        $styleObj = $window.TryFindResource($styleKey)
-        if ($styleObj) { $btnLog.Style = $styleObj }
-        $btnLog.ToolTip = if ($isCapturing) {
-            '点击停止抓包脚本（日志文件: ' + $logPath + '）'
-        } else {
-            '切换为 ' + $pkg + ' 并开启应用日志抓包（支持重启续抓）'
-        }
-    }
+    Set-LogSessionButtonState -sessionKey ('Preset' + $presetIndex) -targetLabel $pkg -isCapturing $isCapturing -logPath $logPath
 }
 
-function Stop-AppLogCapture([int]$PresetIndex, [switch]$Silent, [switch]$ExitedExternally) {
-    if (-not $script:presetLogSessions -or -not $script:presetLogSessions.ContainsKey($PresetIndex)) { return }
-    $session = $script:presetLogSessions[$PresetIndex]
-    $script:presetLogSessions.Remove($PresetIndex)
+function Complete-LogSession([string]$SessionKey, [switch]$Silent) {
+    if (-not $script:logSessions -or -not $script:logSessions.ContainsKey($SessionKey)) { return }
+    $session = $script:logSessions[$SessionKey]
+    $script:logSessions.Remove($SessionKey)
 
     if ($session.Timer) {
         try { $session.Timer.Stop() } catch {}
         if ($script:uiTimers) { [void]$script:uiTimers.Remove($session.Timer) }
     }
-    if (-not $ExitedExternally -and $session.Process) {
-        $stillRunning = $false
-        try { $stillRunning = -not $session.Process.HasExited } catch {}
-        if ($stillRunning) {
-            Stop-ProcessTreeById $session.ProcessId
-            try { $session.Process.WaitForExit(1500) | Out-Null } catch {}
-        }
+    if (-not $script:isWindowClosing) {
+        Drain-SessionLogQueue $session
     }
-    if ($session.Process) {
-        try { $session.Process.Dispose() } catch {}
-    }
-    if ($session.ScriptPath -and (Test-Path -LiteralPath $session.ScriptPath)) {
-        Remove-Item -LiteralPath $session.ScriptPath -Force -ErrorAction SilentlyContinue
-    }
-
-    Set-PresetLogButtonState -presetIndex $PresetIndex -pkg $session.Pkg -isCapturing $false
-    if (-not $Silent) {
-        $verb = if ($ExitedExternally) { '抓包脚本已关闭' } else { '已停止抓包' }
-        Log ($verb + ' [' + $session.Pkg + ']，日志已保存至: ' + $session.LogPath)
-    }
-}
-
-function Build-PresetLogMonitorScript([string]$adbExe, [string]$serial, [string]$pkg, [string]$logPath, [string]$initialPid, [string]$windowTitle, [string]$selfScriptPath, [string]$hwSerial) {
-    $template = @'
-$OutputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-
-$adbExe = __ADB_EXE__
-$serial = __SERIAL__
-$pkg = __PKG__
-$logPath = __LOG_PATH__
-$initialPid = __INITIAL_PID__
-$windowTitle = __WINDOW_TITLE__
-$selfScriptPath = __SELF_SCRIPT_PATH__
-$hwSerial = __HW_SERIAL__
-
-try { $Host.UI.RawUI.WindowTitle = $windowTitle } catch {}
-
-function Quote-Sh([string]$t) { "'" + ($t -replace "'", "'\''") + "'" }
-function Quote-Arg([string]$t) {
-    if ($null -eq $t -or $t.Length -eq 0) { return '""' }
-    if ($t -notmatch '[\s"]') { return $t }
-    $e = $t -replace '(\\*)"', '$1$1\"'
-    $e = $e -replace '(\\+)$', '$1$1'
-    return '"' + $e + '"'
-}
-function Join-Args([string[]]$arr) { ($arr | ForEach-Object { Quote-Arg $_ }) -join ' ' }
-
-function Invoke-AdbQuick([string[]]$adbArgs) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $adbExe
-    $psi.Arguments = Join-Args $adbArgs
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    try {
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $outTask = $p.StandardOutput.ReadToEndAsync()
-        $errTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit(3000)) {
-            try { $p.Kill() } catch {}
-            try { $p.Dispose() } catch {}
-            return @{ Status = 'AdbError'; Error = 'adb 超时'; Out = '' }
-        }
-        try { [void][System.Threading.Tasks.Task]::WaitAll(@([System.Threading.Tasks.Task]$outTask, [System.Threading.Tasks.Task]$errTask), 1000) } catch {}
-        $out = ''
-        $err = ''
-        try { $out = $outTask.Result } catch {}
-        try { $err = $errTask.Result } catch {}
-        $code = $p.ExitCode
-        $p.Dispose()
-        $outText = if ($out) { $out.Trim() } else { '' }
-        $errText = if ($err) { $err.Trim() } else { '' }
-        if ($errText -or $outText -match '(?im)^(?:error:|adb(?:\.exe)?:|\*\s*daemon|closed$|device\s+(?:offline|unauthorized|not found))') {
-            return @{ Status = 'AdbError'; Error = $(if ($errText) { $errText } else { $outText }); Out = $outText }
-        }
-        return @{ Status = 'Ok'; ExitCode = $code; Out = $outText }
-    } catch {
-        return @{ Status = 'AdbError'; Error = $_.Exception.Message; Out = '' }
-    }
-}
-
-function Find-PidInText([string]$text, [string]$preferredPid = '') {
-    if (-not $text) { return $null }
-    $pids = New-Object System.Collections.Generic.List[string]
-    foreach ($rawLine in ($text -split '\r?\n')) {
-        $line = $rawLine.Trim()
-        if ($line -match '^[\d\s]+$') {
-            foreach ($m in [regex]::Matches($line, '\b\d+\b')) {
-                if (-not $pids.Contains($m.Value)) { $pids.Add($m.Value) }
+    if ($session.PowerShell) {
+        try {
+            if ($session.Async -and $session.Async.IsCompleted) {
+                $null = $session.PowerShell.EndInvoke($session.Async)
             }
-        }
+        } catch {}
+        try { $session.PowerShell.Dispose() } catch {}
     }
-    if ($pids.Count -eq 0) { return $null }
-    if ($preferredPid -and $pids.Contains($preferredPid)) { return $preferredPid }
-    return $pids[0]
-}
+    if ($session.Runspace) {
+        try { $session.Runspace.Close() } catch {}
+        try { $session.Runspace.Dispose() } catch {}
+    }
 
-function Find-PidFromAmsAndPs([string]$text, [string]$preferredPid = '') {
-    if (-not $text) { return $null }
-    $pids = New-Object System.Collections.Generic.List[string]
-    $escPkg = [regex]::Escape($pkg)
-    $inPs = $false
-    foreach ($rawLine in ($text -split '\r?\n')) {
-        $line = $rawLine.Trim()
-        if (-not $line) { continue }
-        if ($line -eq '===PS===') { $inPs = $true; continue }
-        if (-not $inPs) {
-            if ($line -match ('(?:\s|^)(\d+):' + $escPkg + '(?:/|\s|$)')) {
-                if (-not $pids.Contains($matches[1])) { $pids.Add($matches[1]) }
+    if (-not $script:isWindowClosing) {
+        Set-LogSessionButtonState -sessionKey $SessionKey -targetLabel $session.TargetLabel -isCapturing $false
+        Set-ScriptTabStatusDot -sessionKey $SessionKey -brushKey 'BrushTextMuted'
+        Update-LogHeaderHint
+        if (-not $Silent) {
+            $doneMsg = '已停止' + $session.ActionLabel + ' [' + $session.TargetLabel + ']（共写入 ' + $session.Stats.Lines + ' 行），日志已保存至: ' + $session.LogPath
+            if ($session.TextBox) {
+                Append-RawLogLine ('[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $doneMsg) $session.TextBox
             }
-        } else {
-            $tokens = $line -split '\s+'
-            if ($tokens.Count -ge 2 -and $tokens[-1] -eq $pkg) {
-                $candidate = if ($tokens[0] -match '^\d+$') { $tokens[0] } elseif ($tokens[1] -match '^\d+$') { $tokens[1] } else { $null }
-                if ($candidate -and -not $pids.Contains($candidate)) { $pids.Add($candidate) }
-            }
+            Log $doneMsg
+        }
+        if ($session.RemoveTabOnComplete) {
+            Close-ScriptLogTab $SessionKey
         }
     }
-    if ($pids.Count -eq 0) { return $null }
-    if ($preferredPid -and $pids.Contains($preferredPid)) { return $preferredPid }
-    return $pids[0]
 }
 
-function Test-PidMatchesPackage([string]$pidText) {
-    if ($pidText -notmatch '^\d+$') { return @{ State = 'NotRunning' } }
-    $cmd = "if [ -r /proc/$pidText/cmdline ]; then cat /proc/$pidText/cmdline 2>/dev/null; echo; cat /proc/$pidText/stat 2>/dev/null; fi"
-    $res = Invoke-AdbQuick @('-s', $serial, 'shell', $cmd)
-    if ($res.Status -eq 'AdbError') {
-        return @{ State = 'AdbError'; Error = $res.Error }
+function Stop-LogSession([string]$SessionKey, [switch]$WaitForExit, [switch]$Silent) {
+    if (-not $script:logSessions -or -not $script:logSessions.ContainsKey($SessionKey)) { return }
+    $session = $script:logSessions[$SessionKey]
+    $session.StopFlag.Value = $true
+    if (-not $WaitForExit -and -not $script:isWindowClosing) {
+        Set-LogSessionButtonState -sessionKey $SessionKey -targetLabel $session.TargetLabel -isCapturing $true -logPath $session.LogPath -enabled $false
+        return
     }
-    $lines = @($res.Out -split '\r?\n')
-    $cmdline = if ($lines.Count -ge 1) { ($lines[0].Replace([char]0, ' ')).Trim() } else { '' }
-    $statLine = if ($lines.Count -ge 2) { $lines[1].Trim() } else { '' }
-    $pkgPattern = '(?:^|\s)' + [regex]::Escape($pkg) + '(?:\s|$)'
-    if ($cmdline -match $pkgPattern -and $statLine -notmatch '\)\s+Z\b') {
-        return @{ State = 'Alive'; Pid = $pidText }
-    }
-    return @{ State = 'NotRunning' }
-}
 
-function Get-TargetPidState([string]$knownPid) {
-    $res = Invoke-AdbQuick @('-s', $serial, 'shell', 'pidof', (Quote-Sh $pkg))
-    if ($res.Status -eq 'AdbError') {
-        return @{ State = 'AdbError'; Error = $res.Error }
-    }
-    $found = Find-PidInText $res.Out $knownPid
-    if ($found) {
-        return @{ State = 'Alive'; Pid = $found }
-    }
-    if ($knownPid) {
-        $procCheck = Test-PidMatchesPackage $knownPid
-        if ($procCheck.State -ne 'NotRunning') { return $procCheck }
-    }
-    $fallbackCmd = "dumpsys activity lru 2>/dev/null; echo '===PS==='; (ps -A -o PID=,NAME= 2>/dev/null || ps -A 2>/dev/null || ps 2>/dev/null)"
-    $res2 = Invoke-AdbQuick @('-s', $serial, 'shell', $fallbackCmd)
-    if ($res2.Status -eq 'AdbError') {
-        return @{ State = 'AdbError'; Error = $res2.Error }
-    }
-    $found2 = Find-PidFromAmsAndPs $res2.Out $knownPid
-    if ($found2) {
-        return @{ State = 'Alive'; Pid = $found2 }
-    }
-    return @{ State = 'NotRunning' }
-}
-
-function Try-RecoverAdbConnection {
-    if ($serial -match '^\d+\.\d+\.\d+\.\d+:\d+$') {
-        $null = Invoke-AdbQuick @('connect', $serial)
-    }
-    $devRes = Invoke-AdbQuick @('devices')
-    if ($devRes.Status -ne 'Ok' -or -not $devRes.Out) { return $false }
-
-    $onlineSerials = New-Object System.Collections.Generic.List[string]
-    foreach ($rawLine in ($devRes.Out -split '\r?\n')) {
-        if ($rawLine.Trim() -match '^(\S+)\s+device$') {
-            $onlineSerials.Add($matches[1])
+    if ($session.Async) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $session.Async.IsCompleted -and $sw.ElapsedMilliseconds -lt 1000) {
+            Start-Sleep -Milliseconds 25
         }
     }
-    if ($onlineSerials.Contains($serial)) { return $true }
+    Complete-LogSession -SessionKey $SessionKey -Silent:$Silent
+}
 
-    if ($hwSerial) {
-        foreach ($cand in $onlineSerials) {
-            $hwCheck = Invoke-AdbQuick @('-s', $cand, 'shell', 'getprop', 'ro.serialno')
-            if ($hwCheck.Status -eq 'Ok' -and $hwCheck.Out.Trim() -eq $hwSerial) {
-                $script:serial = $cand
-                Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] 检测到同一设备通过新通道重连 (' + $script:serial + ')，继续监测...')
-                return $true
-            }
+function Stop-AllLogSessionsOnClose {
+    if (-not $script:logSessions -or $script:logSessions.Count -eq 0) { return }
+    foreach ($k in @($script:logSessions.Keys)) {
+        $s = $script:logSessions[$k]
+        if ($s -and $s.StopFlag) { $s.StopFlag.Value = $true }
+    }
+    foreach ($k in @($script:logSessions.Keys)) {
+        Stop-LogSession -SessionKey $k -WaitForExit -Silent
+    }
+}
+
+$script:BackgroundLogWorkerScript = {
+    param($adbExe, $serial, $pkg, $logPath, $initialPid, $hwSerial, $mode, $tagLabel, $stopFlag, $closeFlag, $logQueue, $stats)
+
+    function Should-Stop { return ($stopFlag.Value -or $closeFlag.Value) }
+    function Emit-Log([string]$msg) {
+        if ($logQueue) {
+            $logQueue.Enqueue('[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $msg)
         }
     }
-    return $false
-}
-
-function Start-PidLogcat([string]$targetPid) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $adbExe
-    $psi.Arguments = Join-Args @('-s', $serial, 'logcat', ('--pid=' + $targetPid), '-v', 'time')
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $false
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    return [System.Diagnostics.Process]::Start($psi)
-}
-
-function Stop-PidLogcat($proc) {
-    if (-not $proc) { return }
-    try {
-        if (-not $proc.HasExited) { $proc.Kill() }
-        $proc.WaitForExit(1000) | Out-Null
-    } catch {}
-    try { $proc.Dispose() } catch {}
-}
-
-Write-Host ('[抓包日志] ' + $logPath)
-Write-Host ('[监测目标] ' + $pkg + ' (设备: ' + $serial + ')')
-Write-Host '实时监测进程 PID 中（进程被杀重启后将自动续写原文件）；点击主界面“停止抓包”或关闭本窗口停止。'
-
-$logDir = Split-Path -Parent $logPath
-if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
-    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-}
-
-$writer = New-Object System.IO.StreamWriter($logPath, $true, ([System.Text.UTF8Encoding]::new($false)))
-$writer.AutoFlush = $true
-
-$currentPid = if ($initialPid -match '^\d+$') { $initialPid } else { $null }
-$hasCapturedOnce = [bool]$currentPid
-$missCount = 0
-$adbOfflineNotified = $false
-$adbWasOffline = $false
-$lineCount = 0
-$logcatProc = $null
-$readTask = $null
-$pollSw = [System.Diagnostics.Stopwatch]::StartNew()
-$titleSw = [System.Diagnostics.Stopwatch]::StartNew()
-$recoverySw = [System.Diagnostics.Stopwatch]::StartNew()
-
-try {
-    if ($currentPid) {
-        Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] 已捕获初始 PID: ' + $currentPid + '，开始写入日志...')
-        $logcatProc = Start-PidLogcat $currentPid
-        $readTask = $logcatProc.StandardOutput.ReadLineAsync()
-    } else {
-        Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] 等待应用启动以获取 PID...')
+    function Quote-Sh([string]$t) { "'" + ($t -replace "'", "'\''") + "'" }
+    function Quote-Arg([string]$t) {
+        if ($null -eq $t -or $t.Length -eq 0) { return '""' }
+        if ($t -notmatch '[\s"]') { return $t }
+        $e = $t -replace '(\\*)"', '$1$1\"'
+        $e = $e -replace '(\\+)$', '$1$1'
+        return '"' + $e + '"'
     }
+    function Join-Args([string[]]$arr) { ($arr | ForEach-Object { Quote-Arg $_ }) -join ' ' }
 
-    while ($true) {
-        if ($readTask) {
-            try {
-                [void]$readTask.Wait(150)
-                $batchCount = 0
-                while ($readTask -and $readTask.IsCompleted -and $batchCount -lt 200) {
-                    $line = $readTask.Result
-                    if ($null -eq $line) {
-                        $readTask = $null
-                        break
-                    }
-                    $writer.WriteLine($line)
-                    $lineCount++
-                    $batchCount++
-                    $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+    function Invoke-BgAdbQuick([string[]]$adbArgs) {
+        if (Should-Stop) { return @{ Status = 'Stopped'; Out = '' } }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $adbExe
+        $psi.Arguments = Join-Args $adbArgs
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        try {
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            $exited = $false
+            for ($w = 0; $w -lt 30; $w++) {
+                if (Should-Stop) {
+                    try { $p.Kill() } catch {}
+                    try { $p.Dispose() } catch {}
+                    return @{ Status = 'Stopped'; Out = '' }
                 }
-            } catch {
-                $readTask = $null
+                if ($p.WaitForExit(100)) {
+                    $exited = $true
+                    break
+                }
             }
-        } else {
-            Start-Sleep -Milliseconds 150
+            if (-not $exited) {
+                try { $p.Kill() } catch {}
+                try { $p.Dispose() } catch {}
+                return @{ Status = 'AdbError'; Error = 'adb 超时'; Out = '' }
+            }
+            try { [void][System.Threading.Tasks.Task]::WaitAll(@([System.Threading.Tasks.Task]$outTask, [System.Threading.Tasks.Task]$errTask), 1000) } catch {}
+            $out = ''
+            $err = ''
+            try { $out = $outTask.Result } catch {}
+            try { $err = $errTask.Result } catch {}
+            $code = $p.ExitCode
+            $p.Dispose()
+            $outText = if ($out) { $out.Trim() } else { '' }
+            $errText = if ($err) { $err.Trim() } else { '' }
+            if ($errText -or $outText -match '(?im)^(?:error:|adb(?:\.exe)?:|\*\s*daemon|closed$|device\s+(?:offline|unauthorized|not found))') {
+                return @{ Status = 'AdbError'; Error = $(if ($errText) { $errText } else { $outText }); Out = $outText }
+            }
+            return @{ Status = 'Ok'; ExitCode = $code; Out = $outText }
+        } catch {
+            return @{ Status = 'AdbError'; Error = $_.Exception.Message; Out = '' }
         }
+    }
 
-        if ($titleSw.ElapsedMilliseconds -ge 1000) {
-            $titleSw.Restart()
-            $stateText = if ($adbWasOffline) {
-                'ADB 断开等待重连... | 已写入 ' + $lineCount + ' 行'
-            } elseif ($currentPid) {
-                'PID: ' + $currentPid + ' | 已写入 ' + $lineCount + ' 行'
+    function Find-PidInText([string]$text, [string]$preferredPid = '') {
+        if (-not $text) { return $null }
+        $pids = New-Object System.Collections.Generic.List[string]
+        foreach ($rawLine in ($text -split '\r?\n')) {
+            $line = $rawLine.Trim()
+            if ($line -match '^[\d\s]+$') {
+                foreach ($m in [regex]::Matches($line, '\b\d+\b')) {
+                    if (-not $pids.Contains($m.Value)) { $pids.Add($m.Value) }
+                }
+            }
+        }
+        if ($pids.Count -eq 0) { return $null }
+        if ($preferredPid -and $pids.Contains($preferredPid)) { return $preferredPid }
+        return $pids[0]
+    }
+
+    function Find-PidFromAmsAndPs([string]$text, [string]$preferredPid = '') {
+        if (-not $text) { return $null }
+        $pids = New-Object System.Collections.Generic.List[string]
+        $escPkg = [regex]::Escape($pkg)
+        $inPs = $false
+        foreach ($rawLine in ($text -split '\r?\n')) {
+            $line = $rawLine.Trim()
+            if (-not $line) { continue }
+            if ($line -eq '===PS===') { $inPs = $true; continue }
+            if (-not $inPs) {
+                if ($line -match ('(?:\s|^)(\d+):' + $escPkg + '(?:/|\s|$)')) {
+                    if (-not $pids.Contains($matches[1])) { $pids.Add($matches[1]) }
+                }
             } else {
-                '等待启动... | 已写入 ' + $lineCount + ' 行'
+                $tokens = $line -split '\s+'
+                if ($tokens.Count -ge 2 -and $tokens[-1] -eq $pkg) {
+                    $candidate = if ($tokens[0] -match '^\d+$') { $tokens[0] } elseif ($tokens[1] -match '^\d+$') { $tokens[1] } else { $null }
+                    if ($candidate -and -not $pids.Contains($candidate)) { $pids.Add($candidate) }
+                }
             }
-            try { $Host.UI.RawUI.WindowTitle = $windowTitle + ' | ' + $stateText } catch {}
+        }
+        if ($pids.Count -eq 0) { return $null }
+        if ($preferredPid -and $pids.Contains($preferredPid)) { return $preferredPid }
+        return $pids[0]
+    }
+
+    function Test-PidMatchesPackage([string]$pidText) {
+        if ($pidText -notmatch '^\d+$') { return @{ State = 'NotRunning' } }
+        $cmd = "if [ -r /proc/$pidText/cmdline ]; then cat /proc/$pidText/cmdline 2>/dev/null; echo; cat /proc/$pidText/stat 2>/dev/null; fi"
+        $res = Invoke-BgAdbQuick @('-s', $serial, 'shell', $cmd)
+        if ($res.Status -eq 'Stopped') { return @{ State = 'Stopped' } }
+        if ($res.Status -eq 'AdbError') { return @{ State = 'AdbError'; Error = $res.Error } }
+        $lines = @($res.Out -split '\r?\n')
+        $cmdline = if ($lines.Count -ge 1) { ($lines[0].Replace([char]0, ' ')).Trim() } else { '' }
+        $statLine = if ($lines.Count -ge 2) { $lines[1].Trim() } else { '' }
+        $pkgPattern = '(?:^|\s)' + [regex]::Escape($pkg) + '(?:\s|$)'
+        if ($cmdline -match $pkgPattern -and $statLine -notmatch '\)\s+Z\b') {
+            return @{ State = 'Alive'; Pid = $pidText }
+        }
+        return @{ State = 'NotRunning' }
+    }
+
+    function Get-TargetPidState([string]$knownPid) {
+        $res = Invoke-BgAdbQuick @('-s', $serial, 'shell', 'pidof', (Quote-Sh $pkg))
+        if ($res.Status -eq 'Stopped') { return @{ State = 'Stopped' } }
+        if ($res.Status -eq 'AdbError') { return @{ State = 'AdbError'; Error = $res.Error } }
+        $found = Find-PidInText $res.Out $knownPid
+        if ($found) { return @{ State = 'Alive'; Pid = $found } }
+
+        if ($knownPid) {
+            $procCheck = Test-PidMatchesPackage $knownPid
+            if ($procCheck.State -ne 'NotRunning') { return $procCheck }
         }
 
-        $pollIntervalMs = if ($adbWasOffline) { 500 } elseif ($currentPid -and $missCount -eq 0) { 300 } else { 150 }
-        if ($pollSw.ElapsedMilliseconds -ge $pollIntervalMs) {
-            $pollSw.Restart()
-            $probe = Get-TargetPidState $currentPid
+        $fallbackCmd = "dumpsys activity lru 2>/dev/null; echo '===PS==='; (ps -A -o PID=,NAME= 2>/dev/null || ps -A 2>/dev/null || ps 2>/dev/null)"
+        $res2 = Invoke-BgAdbQuick @('-s', $serial, 'shell', $fallbackCmd)
+        if ($res2.Status -eq 'Stopped') { return @{ State = 'Stopped' } }
+        if ($res2.Status -eq 'AdbError') { return @{ State = 'AdbError'; Error = $res2.Error } }
+        $found2 = Find-PidFromAmsAndPs $res2.Out $knownPid
+        if ($found2) { return @{ State = 'Alive'; Pid = $found2 } }
+        return @{ State = 'NotRunning' }
+    }
 
-            if ($probe.State -eq 'AdbError') {
-                $adbWasOffline = $true
-                # 断开时立刻清理旧 logcat 进程，防止重连后卡在失效 socket 上
-                if ($logcatProc) {
-                    Stop-PidLogcat $logcatProc
-                    $logcatProc = $null
+    function Try-RecoverAdbConnection {
+        if (Should-Stop) { return $false }
+        if ($serial -match '^\d+\.\d+\.\d+\.\d+:\d+$') {
+            $null = Invoke-BgAdbQuick @('connect', $serial)
+        }
+        $devRes = Invoke-BgAdbQuick @('devices')
+        if ($devRes.Status -ne 'Ok' -or -not $devRes.Out) { return $false }
+
+        $onlineSerials = New-Object System.Collections.Generic.List[string]
+        foreach ($rawLine in ($devRes.Out -split '\r?\n')) {
+            if ($rawLine.Trim() -match '^(\S+)\s+device$') {
+                $onlineSerials.Add($matches[1])
+            }
+        }
+        if ($onlineSerials.Contains($serial)) { return $true }
+
+        if ($hwSerial) {
+            foreach ($cand in $onlineSerials) {
+                if (Should-Stop) { return $false }
+                $hwCheck = Invoke-BgAdbQuick @('-s', $cand, 'shell', 'getprop', 'ro.serialno')
+                if ($hwCheck.Status -eq 'Ok' -and $hwCheck.Out.Trim() -eq $hwSerial) {
+                    $script:serial = $cand
+                    Emit-Log ('检测到同一设备通过新通道重连 (' + $script:serial + ')，继续抓包...')
+                    return $true
+                }
+            }
+        }
+        return $false
+    }
+
+    function Start-LogcatProc([string]$targetPid) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $adbExe
+        $adbArgs = if ($mode -eq 'Global') {
+            @('-s', $serial, 'logcat', '-v', 'time')
+        } else {
+            @('-s', $serial, 'logcat', ('--pid=' + $targetPid), '-v', 'time')
+        }
+        $psi.Arguments = Join-Args $adbArgs
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $false
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        return [System.Diagnostics.Process]::Start($psi)
+    }
+
+    function Stop-LogcatProc($proc) {
+        if (-not $proc) { return }
+        try {
+            if (-not $proc.HasExited) { $proc.Kill() }
+            $proc.WaitForExit(1000) | Out-Null
+        } catch {}
+        try { $proc.Dispose() } catch {}
+    }
+
+    $logDir = Split-Path -Parent $logPath
+    if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
+        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+    }
+
+    $fs = $null
+    $writer = $null
+    $logcatProc = $null
+    $readTask = $null
+
+    try {
+        $fs = New-Object System.IO.FileStream($logPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+        $writer = New-Object System.IO.StreamWriter($fs, ([System.Text.UTF8Encoding]::new($false)))
+        $writer.AutoFlush = $true
+
+        $currentPid = if ($initialPid -match '^\d+$') { $initialPid } else { $null }
+        $hasCapturedOnce = [bool]$currentPid
+        $missCount = 0
+        $adbOfflineNotified = $false
+        $adbWasOffline = $false
+        $lineCount = 0
+        $pollSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $recoverySw = [System.Diagnostics.Stopwatch]::StartNew()
+
+        if ($mode -eq 'Global') {
+            Emit-Log ('全局日志开始写入: ' + $logPath)
+            Emit-Log ('监测设备: ' + $serial)
+            $logcatProc = Start-LogcatProc ''
+            $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+        } elseif ($currentPid) {
+            $stats.CurrentPid = $currentPid
+            Emit-Log ('日志文件路径: ' + $logPath)
+            Emit-Log ('监测目标: ' + $pkg + ' (设备: ' + $serial + ')')
+            Emit-Log ('已捕获初始 PID: ' + $currentPid + '，开始写入日志...')
+            $logcatProc = Start-PidLogcat $currentPid
+            $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+        } else {
+            Emit-Log ('日志文件路径: ' + $logPath)
+            Emit-Log ('监测目标: ' + $pkg + ' (设备: ' + $serial + ')')
+            Emit-Log '等待应用启动以获取 PID...'
+        }
+
+        while (-not (Should-Stop)) {
+            if ($readTask) {
+                try {
+                    [void]$readTask.Wait(100)
+                    $batchCount = 0
+                    while ($readTask -and $readTask.IsCompleted -and $batchCount -lt 200 -and -not (Should-Stop)) {
+                        $line = $readTask.Result
+                        if ($null -eq $line) {
+                            $readTask = $null
+                            break
+                        }
+                        $writer.WriteLine($line)
+                        $lineCount++
+                        $stats.Lines = $lineCount
+                        $batchCount++
+                        $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+                    }
+                } catch {
                     $readTask = $null
                 }
-                if (-not $adbOfflineNotified) {
-                    Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] ADB 连接异常/断开 (' + $probe.Error + ')，等待重连...')
-                    $adbOfflineNotified = $true
-                    $recoverySw.Restart()
-                } elseif ($recoverySw.ElapsedMilliseconds -ge 2000) {
-                    $recoverySw.Restart()
-                    if (Try-RecoverAdbConnection) {
-                        $probe = Get-TargetPidState $currentPid
-                    }
-                }
-                if ($probe.State -eq 'AdbError') {
-                    continue
-                }
+            } else {
+                Start-Sleep -Milliseconds 100
             }
 
-            $justReconnected = $adbWasOffline
-            $adbWasOffline = $false
-            $adbOfflineNotified = $false
-            if ($probe.State -eq 'NotRunning') {
-                if ($justReconnected -and -not $currentPid) {
-                    Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] ADB 已重连，当前目标应用未运行，等待启动...')
-                }
-                if ($currentPid) {
-                    $missCount++
-                    # 连续 3 次确认 pidof、/proc/<pid> 与 AMS/ps 均不存在才判定退出
-                    if ($missCount -ge 3) {
-                        Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] 检测到进程已退出 (原 PID: ' + $currentPid + ')，等待应用重启...')
-                        $currentPid = $null
-                        $missCount = 0
-                        if ($logcatProc) {
-                            Stop-PidLogcat $logcatProc
-                            $logcatProc = $null
-                            $readTask = $null
+            if (Should-Stop) { break }
+
+            if ($mode -eq 'Global') {
+                if (-not $logcatProc -or $logcatProc.HasExited) {
+                    if ($logcatProc) {
+                        Stop-LogcatProc $logcatProc
+                        $logcatProc = $null
+                        $readTask = $null
+                    }
+                    $stats.AdbOffline = $true
+                    if (-not $adbOfflineNotified) {
+                        Emit-Log 'ADB 连接断开，等待重连...'
+                        $adbOfflineNotified = $true
+                        $recoverySw.Restart()
+                    } elseif ($recoverySw.ElapsedMilliseconds -ge 1500) {
+                        $recoverySw.Restart()
+                        if (Try-RecoverAdbConnection) {
+                            $stats.AdbOffline = $false
+                            $adbOfflineNotified = $false
+                            Emit-Log 'ADB 已重连，继续写入原全局日志文件...'
+                            $logcatProc = Start-LogcatProc ''
+                            $readTask = $logcatProc.StandardOutput.ReadLineAsync()
                         }
                     }
                 }
                 continue
             }
 
-            $missCount = 0
-            $latestPid = $probe.Pid
-            if ($latestPid -ne $currentPid) {
-                if ($logcatProc) {
-                    Stop-PidLogcat $logcatProc
-                    $logcatProc = $null
-                    $readTask = $null
+            $pollIntervalMs = if ($adbWasOffline) { 500 } elseif ($currentPid -and $missCount -eq 0) { 300 } else { 150 }
+            if ($pollSw.ElapsedMilliseconds -ge $pollIntervalMs) {
+                $pollSw.Restart()
+                $probe = Get-TargetPidState $currentPid
+                if ($probe.State -eq 'Stopped' -or (Should-Stop)) { break }
+
+                if ($probe.State -eq 'AdbError') {
+                    $adbWasOffline = $true
+                    $stats.AdbOffline = $true
+                    if ($logcatProc) {
+                        Stop-LogcatProc $logcatProc
+                        $logcatProc = $null
+                        $readTask = $null
+                    }
+                    if (-not $adbOfflineNotified) {
+                        Emit-Log ('ADB 连接异常/断开 (' + $probe.Error + ')，等待重连...')
+                        $adbOfflineNotified = $true
+                        $recoverySw.Restart()
+                    } elseif ($recoverySw.ElapsedMilliseconds -ge 1500) {
+                        $recoverySw.Restart()
+                        if (Try-RecoverAdbConnection) {
+                            $probe = Get-TargetPidState $currentPid
+                            if ($probe.State -eq 'Stopped' -or (Should-Stop)) { break }
+                        }
+                    }
+                    if ($probe.State -eq 'AdbError') { continue }
                 }
-                $currentPid = $latestPid
-                if ($hasCapturedOnce) {
-                    $prefix = if ($justReconnected) { 'ADB 已重连并检测到应用新进程 (新 PID: ' } else { '检测到应用重新启动 (新 PID: ' }
-                    Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $prefix + $currentPid + ')，继续写入原日志文件...')
-                } else {
-                    Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] 检测到应用已启动 (PID: ' + $currentPid + ')，开始写入日志...')
-                    $hasCapturedOnce = $true
+
+                $justReconnected = $adbWasOffline
+                $adbWasOffline = $false
+                $adbOfflineNotified = $false
+                $stats.AdbOffline = $false
+
+                if ($probe.State -eq 'NotRunning') {
+                    if ($justReconnected -and -not $currentPid) {
+                        Emit-Log 'ADB 已重连，当前目标应用未运行，等待启动...'
+                    }
+                    if ($currentPid) {
+                        $missCount++
+                        if ($missCount -ge 3) {
+                            Emit-Log ('检测到进程已退出 (原 PID: ' + $currentPid + ')，等待应用重启...')
+                            $currentPid = $null
+                            $stats.CurrentPid = $null
+                            $missCount = 0
+                            if ($logcatProc) {
+                                Stop-LogcatProc $logcatProc
+                                $logcatProc = $null
+                                $readTask = $null
+                            }
+                        }
+                    }
+                    continue
                 }
-                $logcatProc = Start-PidLogcat $currentPid
-                $readTask = $logcatProc.StandardOutput.ReadLineAsync()
-            } elseif (-not $logcatProc -or $logcatProc.HasExited) {
-                if ($logcatProc) {
-                    Stop-PidLogcat $logcatProc
-                    $logcatProc = $null
-                    $readTask = $null
+
+                $missCount = 0
+                $latestPid = $probe.Pid
+                if ($latestPid -ne $currentPid) {
+                    if ($logcatProc) {
+                        Stop-LogcatProc $logcatProc
+                        $logcatProc = $null
+                        $readTask = $null
+                    }
+                    $currentPid = $latestPid
+                    $stats.CurrentPid = $currentPid
+                    if ($hasCapturedOnce) {
+                        $prefix = if ($justReconnected) { 'ADB 已重连并检测到应用新进程 (新 PID: ' } else { '检测到应用重新启动 (新 PID: ' }
+                        Emit-Log ($prefix + $currentPid + ')，继续写入原日志文件...')
+                    } else {
+                        Emit-Log ('检测到应用已启动 (PID: ' + $currentPid + ')，开始写入日志...')
+                        $hasCapturedOnce = $true
+                    }
+                    $logcatProc = Start-LogcatProc $currentPid
+                    $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+                } elseif (-not $logcatProc -or $logcatProc.HasExited) {
+                    if ($logcatProc) {
+                        Stop-LogcatProc $logcatProc
+                        $logcatProc = $null
+                        $readTask = $null
+                    }
+                    $msg = if ($justReconnected) {
+                        'ADB 已重连，恢复日志抓包 (PID: ' + $currentPid + ')，继续写入原日志文件...'
+                    } else {
+                        '日志连接已恢复 (PID: ' + $currentPid + ')，继续写入原日志文件...'
+                    }
+                    Emit-Log $msg
+                    $logcatProc = Start-LogcatProc $currentPid
+                    $readTask = $logcatProc.StandardOutput.ReadLineAsync()
                 }
-                $msg = if ($justReconnected) {
-                    'ADB 已重连，恢复日志抓包 (PID: ' + $currentPid + ')，继续写入原日志文件...'
-                } else {
-                    '日志连接已恢复 (PID: ' + $currentPid + ')，继续写入原日志文件...'
-                }
-                Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $msg)
-                $logcatProc = Start-PidLogcat $currentPid
-                $readTask = $logcatProc.StandardOutput.ReadLineAsync()
             }
         }
-    }
-} finally {
-    Stop-PidLogcat $logcatProc
-    try { $writer.Flush() } catch {}
-    try { $writer.Dispose() } catch {}
-    if ($selfScriptPath -and (Test-Path -LiteralPath $selfScriptPath)) {
-        Remove-Item -LiteralPath $selfScriptPath -Force -ErrorAction SilentlyContinue
+    } finally {
+        Stop-LogcatProc $logcatProc
+        try { if ($writer) { $writer.Flush(); $writer.Dispose() } } catch {}
+        try { if ($fs) { $fs.Dispose() } } catch {}
     }
 }
-'@
 
-    return $template.
-        Replace('__ADB_EXE__', (ConvertTo-PwshSingleQuoted $adbExe)).
-        Replace('__SERIAL__', (ConvertTo-PwshSingleQuoted $serial)).
-        Replace('__PKG__', (ConvertTo-PwshSingleQuoted $pkg)).
-        Replace('__LOG_PATH__', (ConvertTo-PwshSingleQuoted $logPath)).
-        Replace('__INITIAL_PID__', (ConvertTo-PwshSingleQuoted $initialPid)).
-        Replace('__WINDOW_TITLE__', (ConvertTo-PwshSingleQuoted $windowTitle)).
-        Replace('__SELF_SCRIPT_PATH__', (ConvertTo-PwshSingleQuoted $selfScriptPath)).
-        Replace('__HW_SERIAL__', (ConvertTo-PwshSingleQuoted $hwSerial))
+function Start-BackgroundLogSession {
+    param(
+        [Parameter(Mandatory = $true)][string]$SessionKey,
+        [Parameter(Mandatory = $true)][ValidateSet('AppMonitor', 'Global')][string]$Mode,
+        [Parameter(Mandatory = $true)]$Device,
+        [string]$Pkg = '',
+        [string]$InitialPid = '',
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string]$TabTitle,
+        [Parameter(Mandatory = $true)][string]$ActionLabel,
+        [Parameter(Mandatory = $true)][string]$TargetLabel
+    )
+
+    $adbExe = Get-AdbExePath
+    $hwRes = Invoke-Adb -ArgumentList @('-s', $Device.Serial, 'shell', 'getprop', 'ro.serialno') -TimeoutMs 2000
+    $hwSerial = if ($hwRes.ExitCode -eq 0 -and $hwRes.Output) { $hwRes.Output.Trim() } else { '' }
+    $tabEntry = Ensure-ScriptLogTab -sessionKey $SessionKey -tabTitle $TabTitle
+
+    $stopFlag = [hashtable]::Synchronized(@{ Value = $false })
+    $logQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $stats = [hashtable]::Synchronized(@{
+        Lines      = 0
+        CurrentPid = $InitialPid
+        AdbOffline = $false
+    })
+
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($script:BackgroundLogWorkerScript)
+    foreach ($arg in @($adbExe, $Device.Serial, $Pkg, $LogPath, $InitialPid, $hwSerial, $Mode, $TabTitle, $stopFlag, $script:closeFlag, $logQueue, $stats)) {
+        [void]$ps.AddArgument($arg)
+    }
+    $async = $ps.BeginInvoke()
+
+    $watchTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $watchTimer.Interval = [TimeSpan]::FromMilliseconds(100)
+    $watchTimer.Tag = $SessionKey
+    if (-not $script:uiTimers) { $script:uiTimers = New-Object System.Collections.ArrayList }
+    [void]$script:uiTimers.Add($watchTimer)
+    $watchTimer.Add_Tick({
+        param($sender, $e)
+        $key = [string]$sender.Tag
+        $sess = $script:logSessions[$key]
+        if (-not $sess) {
+            $sender.Stop()
+            if ($script:uiTimers) { [void]$script:uiTimers.Remove($sender) }
+            return
+        }
+        Drain-SessionLogQueue $sess
+        Update-LogHeaderHint
+        if ($sess.Async.IsCompleted) {
+            Complete-LogSession -SessionKey $key
+        }
+    })
+    $watchTimer.Start()
+
+    $script:logSessions[$SessionKey] = @{
+        SessionKey          = $SessionKey
+        Mode                = $Mode
+        TabTitle            = $TabTitle
+        ActionLabel         = $ActionLabel
+        TargetLabel         = $TargetLabel
+        LogPath             = $LogPath
+        TextBox             = $tabEntry.TextBox
+        StopFlag            = $stopFlag
+        LogQueue            = $logQueue
+        Stats               = $stats
+        Runspace            = $rs
+        PowerShell          = $ps
+        Async               = $async
+        Timer               = $watchTimer
+        RemoveTabOnComplete = $false
+    }
+
+    Set-LogSessionButtonState -sessionKey $SessionKey -targetLabel $TargetLabel -isCapturing $true -logPath $LogPath
+    Update-LogHeaderHint
+    Log ('已开启' + $ActionLabel + ' [' + $TargetLabel + ']，请在「' + $TabTitle + '」标签页查看状态。')
 }
 
 function Start-PresetLogMonitor([int]$PresetIndex, [string]$Pkg) {
-    if ($script:presetLogSessions.ContainsKey($PresetIndex)) {
-        Stop-AppLogCapture -PresetIndex $PresetIndex
+    $sessionKey = 'Preset' + $PresetIndex
+    if ($script:logSessions.ContainsKey($sessionKey)) {
+        Stop-LogSession -SessionKey $sessionKey
         return
     }
 
@@ -4068,7 +4483,7 @@ function Start-PresetLogMonitor([int]$PresetIndex, [string]$Pkg) {
     }
 
     $initialPid = Get-AppRunningPid $dev.Serial $targetPkg
-    # 无论当前是否已运行，都在拉起/启动抓包脚本前清空旧缓存，避免遗漏重启或启动日志
+    # 无论当前是否已运行，都在拉起/启动抓包前清空旧缓存，避免遗漏重启或启动日志
     Invoke-Adb -ArgumentList @('-s', $dev.Serial, 'logcat', '-c') -TimeoutMs 3000 | Out-Null
 
     if (-not $initialPid) {
@@ -4080,78 +4495,21 @@ function Start-PresetLogMonitor([int]$PresetIndex, [string]$Pkg) {
         $initialPid = Get-AppRunningPid $dev.Serial $targetPkg
     }
 
-    $logInfo = New-AppLogFileInfo $dev $targetPkg
-    $bundledAdb = Join-Path $PSScriptRoot 'scrcpy\adb.exe'
-    $adbExe = if (Test-Path -LiteralPath $bundledAdb) {
-        $bundledAdb
-    } else {
-        $adbCmd = Get-Command 'adb.exe' -ErrorAction SilentlyContinue
-        if ($adbCmd) { $adbCmd.Source } else { 'adb.exe' }
-    }
-    $psExe = Join-Path $PSHOME 'powershell.exe'
-    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+    $titleCtrl = $window.FindName('TxtPresetTitle' + $PresetIndex)
+    $presetTitle = if ($titleCtrl -and $titleCtrl.Text) { $titleCtrl.Text.Trim() } else { $targetPkg }
+    $logPath = New-AppLogFileInfo $dev $targetPkg
+    Start-BackgroundLogSession -SessionKey $sessionKey -Mode 'AppMonitor' -Device $dev -Pkg $targetPkg -InitialPid ([string]$initialPid) -LogPath $logPath -TabTitle ('抓包 · ' + $presetTitle) -ActionLabel '抓包' -TargetLabel $targetPkg
+}
 
-    $hwRes = Invoke-Adb -ArgumentList @('-s', $dev.Serial, 'shell', 'getprop', 'ro.serialno') -TimeoutMs 2000
-    $hwSerial = if ($hwRes.ExitCode -eq 0 -and $hwRes.Output) { $hwRes.Output.Trim() } else { '' }
-    $scriptPath = Join-Path $env:TEMP ('DroidOps-LogMon-' + $PresetIndex + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
-    $workerScript = Build-PresetLogMonitorScript -adbExe $adbExe -serial $dev.Serial -pkg $targetPkg -logPath $logInfo.LogPath -initialPid ([string]$initialPid) -windowTitle $logInfo.WindowTitle -selfScriptPath $scriptPath -hwSerial $hwSerial
-
-    try {
-        [System.IO.File]::WriteAllText($scriptPath, $workerScript, ([System.Text.UTF8Encoding]::new($true)))
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $psExe
-        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File ' + (ConvertTo-ProcessArg $scriptPath)
-        $psi.UseShellExecute = $true
-        $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        if (-not $proc) {
-            Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue
-            Log '启动抓包脚本失败。'
-            return
-        }
-    } catch {
-        Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue
-        Log ('启动抓包脚本失败: ' + $_.Exception.Message)
+function Start-ToolbarAppLog {
+    $sessionKey = 'AppLog'
+    if ($script:logSessions.ContainsKey($sessionKey)) {
+        Stop-LogSession -SessionKey $sessionKey
         return
     }
 
-    $watchTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $watchTimer.Interval = [TimeSpan]::FromMilliseconds(400)
-    $watchTimer.Tag = $PresetIndex
-    if (-not $script:uiTimers) { $script:uiTimers = New-Object System.Collections.ArrayList }
-    [void]$script:uiTimers.Add($watchTimer)
-    $watchTimer.Add_Tick({
-        param($sender, $e)
-        $idxKey = [int]$sender.Tag
-        $sess = $script:presetLogSessions[$idxKey]
-        if (-not $sess) {
-            $sender.Stop()
-            if ($script:uiTimers) { [void]$script:uiTimers.Remove($sender) }
-            return
-        }
-        if ($sess.Process.HasExited) {
-            Stop-AppLogCapture -PresetIndex $idxKey -ExitedExternally
-        }
-    })
-    $watchTimer.Start()
-
-    $script:presetLogSessions[$PresetIndex] = @{
-        Index      = $PresetIndex
-        Pkg        = $targetPkg
-        LogPath    = $logInfo.LogPath
-        ScriptPath = $scriptPath
-        Process    = $proc
-        ProcessId  = $proc.Id
-        Timer      = $watchTimer
-    }
-
-    Set-PresetLogButtonState -presetIndex $PresetIndex -pkg $targetPkg -isCapturing $true -logPath $logInfo.LogPath
-    Log ('实时抓包脚本已启动（支持进程被杀重启后自动续抓）: ' + $logInfo.LogPath)
-}
-
-function Start-AppLogCapture([string]$TargetPackage = '', [switch]$LaunchIfNotRunning) {
     $dev = Get-CurrentSelectedDevice
-    $pkg = if ($TargetPackage) { $TargetPackage.Trim() } else { $txtPackage.Text.Trim() }
+    $pkg = $txtPackage.Text.Trim()
     if (-not $dev -or -not $pkg) {
         Log '请确保已选设备和有效包名！'
         return
@@ -4159,69 +4517,32 @@ function Start-AppLogCapture([string]$TargetPackage = '', [switch]$LaunchIfNotRu
 
     $pidResult = Get-AppRunningPid $dev.Serial $pkg
     if (-not $pidResult) {
-        if (-not $LaunchIfNotRunning) {
-            Log '获取应用PID失败，请确保该应用正在运行！'
-            return
-        }
-        if ($script:isWaitingAppLaunch) {
-            Log '正在等待其他应用启动抓包，请稍候...'
-            return
-        }
-
-        $script:isWaitingAppLaunch = $true
-        Log ('应用 ' + $pkg + ' 当前未运行，正在打开应用并监听启动后抓包...')
-        Invoke-Adb @('-s', $dev.Serial, 'logcat', '-c') | Out-Null
-        if (-not (Start-TargetApp $pkg)) {
-            $script:isWaitingAppLaunch = $false
-            Log ('启动应用 ' + $pkg + ' 失败，已取消抓包。')
-            return
-        }
-
-        $script:pendingLog = @{
-            Serial = $dev.Serial
-            Model = $dev.Model
-            OS = $dev.OS
-            Pkg = $pkg
-            Clear = $false
-        }
-        try {
-            Start-UiWork -Work {
-                param($serial, $pkgQuoted, $flag)
-                for ($attempt = 0; $attempt -lt 75; $attempt++) {
-                    if ($flag.Value) { return $null }
-                    $raw = (& adb.exe -s $serial shell pidof -s $pkgQuoted 2>&1 | Out-String).Trim()
-                    $line = if ($raw) { [string](($raw -split '\r?\n')[0]).Trim() } else { '' }
-                    if ($line -match '^\d+$') { return $line }
-                    if ($line -match '^(\d+)\s+\d+') { return $matches[1] }
-                    Start-Sleep -Milliseconds 200
-                }
-                return $null
-            } -ArgumentList @($dev.Serial, (ConvertTo-ShQuoted $pkg), $script:closeFlag) -OnUi {
-                param($result)
-                $script:isWaitingAppLaunch = $false
-                if ($script:isWindowClosing) { return }
-                $found = if ($result) { ([string]$result).Trim() } else { '' }
-                if ($found -notmatch '^\d+$') {
-                    Log ('等待应用 ' + $script:pendingLog.Pkg + ' 启动超时，未能获取 PID。')
-                    return
-                }
-                Log ('检测到应用已启动 (PID: ' + $found + ')，开始抓包...')
-                Open-LogcatWindow $script:pendingLog $found
-            }
-        } catch {
-            $script:isWaitingAppLaunch = $false
-            Log ('等待应用启动失败: ' + $_.Exception.Message)
-        }
+        Log '获取应用PID失败，请确保该应用正在运行！'
         return
     }
 
-    Open-LogcatWindow @{
-        Serial = $dev.Serial
-        Model = $dev.Model
-        OS = $dev.OS
-        Pkg = $pkg
-        Clear = $true
-    } $pidResult
+    Invoke-Adb -ArgumentList @('-s', $dev.Serial, 'logcat', '-c') -TimeoutMs 3000 | Out-Null
+    $logPath = New-AppLogFileInfo $dev $pkg
+    Start-BackgroundLogSession -SessionKey $sessionKey -Mode 'AppMonitor' -Device $dev -Pkg $pkg -InitialPid $pidResult -LogPath $logPath -TabTitle ('应用日志 · ' + $pkg) -ActionLabel '应用日志' -TargetLabel $pkg
+}
+
+function Start-ToolbarGlobalLog {
+    $sessionKey = 'GlobalLog'
+    if ($script:logSessions.ContainsKey($sessionKey)) {
+        Stop-LogSession -SessionKey $sessionKey
+        return
+    }
+
+    $dev = Get-CurrentSelectedDevice
+    if (-not $dev) {
+        Log '请先选择设备！'
+        return
+    }
+
+    $pkg = $txtPackage.Text.Trim()
+    Invoke-Adb -ArgumentList @('-s', $dev.Serial, 'logcat', '-c') -TimeoutMs 3000 | Out-Null
+    $logPath = New-AppLogFileInfo $dev $pkg -Global
+    Start-BackgroundLogSession -SessionKey $sessionKey -Mode 'Global' -Device $dev -Pkg $pkg -InitialPid '' -LogPath $logPath -TabTitle ('全局日志 · ' + $dev.Model) -ActionLabel '全局日志' -TargetLabel $dev.Model
 }
 
 function Invoke-UninstallPackage([string]$TargetPackage = '') {
@@ -4530,22 +4851,11 @@ $btnDisableFirebase.Add_Click({
 })
 
 $btnAppLog.Add_Click({
-    Start-AppLogCapture
+    Start-ToolbarAppLog
 })
 
 $btnGlobalLog.Add_Click({
-    $dev = Get-CurrentSelectedDevice
-    if (-not $dev) { Log '请先选择设备！'; return }
-    $timestamp = Get-Date -Format 'yyyyMMddHHmmss'
-    $logDir = Get-LogDirectory
-    $pkg = $txtPackage.Text.Trim()
-    $ver = if ($pkg) { Get-AppVersion $dev.Serial $pkg } else { 'unknown' }
-    $fileName = $dev.Model + '-' + $dev.OS + '-' + $pkg + '-' + $ver + '-' + $timestamp + '-logcat.txt'
-    $logPath = Join-Path $logDir $fileName
-    $windowTitle = if ($dev.Model -and $dev.Model -ne 'unknown') { $dev.Model + ' - 全局日志' } else { $dev.Serial + ' - 全局日志' }
-    Invoke-Adb @('-s', $dev.Serial, 'logcat', '-c') | Out-Null
-    Start-VisibleLogcat -WindowTitle $windowTitle -LogPath $logPath -AdbArgs @('-s', $dev.Serial, 'logcat', '-v', 'time') -Banner ('全局日志正在写入: ' + $logPath)
-    Log ('全局日志采集已在新窗口启动: ' + $logPath)
+    Start-ToolbarGlobalLog
 })
 
 function Resolve-DeviceTimeInput([string]$timeText) {
