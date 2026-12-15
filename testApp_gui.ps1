@@ -175,6 +175,75 @@ function Get-AdbExePath {
     return 'adb.exe'
 }
 
+function Get-TimeWaitStats {
+    $total = 0
+    $adb5037 = 0
+    try {
+        $conns = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpConnections()
+        foreach ($c in $conns) {
+            if ($c.State -eq [System.Net.NetworkInformation.TcpState]::TimeWait) {
+                $total++
+                if ($c.RemoteEndPoint -and $c.RemoteEndPoint.Port -eq 5037) {
+                    $adb5037++
+                }
+            }
+        }
+    } catch {}
+    return [pscustomobject]@{
+        TotalTimeWait   = $total
+        Adb5037TimeWait = $adb5037
+    }
+}
+
+function Get-ActiveTrackedAdbPids {
+    $keep = New-Object 'System.Collections.Generic.HashSet[int]'
+    if ($script:deviceMonitorStats -and $script:deviceMonitorStats.AdbPid -gt 0) {
+        [void]$keep.Add([int]$script:deviceMonitorStats.AdbPid)
+    }
+    if ($script:logSessions) {
+        foreach ($k in @($script:logSessions.Keys)) {
+            $s = $script:logSessions[$k]
+            if ($s -and $s.Stats) {
+                if ($s.Stats.ProbePid -gt 0) { [void]$keep.Add([int]$s.Stats.ProbePid) }
+                if ($s.Stats.LogcatPid -gt 0) { [void]$keep.Add([int]$s.Stats.LogcatPid) }
+            }
+        }
+    }
+    return $keep
+}
+
+function Clear-IdleAdbClients {
+    $cleaned = 0
+    $keep = Get-ActiveTrackedAdbPids
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='adb.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in @($procs)) {
+            $procId = [int]$p.ProcessId
+            if ($procId -le 0 -or $keep.Contains($procId)) { continue }
+            $cmdLine = [string]$p.CommandLine
+            # 保留 adb 服务端守护进程，仅清理空闲/残留的 adb 客户端短连接进程
+            if ($cmdLine -match '(?i)\b(?:fork-server|nodaemon|server)\b') { continue }
+            try {
+                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+                $cleaned++
+            } catch {}
+        }
+    } catch {}
+    return $cleaned
+}
+
+function Ensure-AdbServerReady {
+    $null = Clear-IdleAdbClients
+    $ret = Invoke-Adb -ArgumentList @('start-server') -TimeoutMs 5000
+    if ($ret.ExitCode -ne 0 -and $ret.Output -match '(?i)10055|缓冲区空间不足|队列已满') {
+        $tw = Get-TimeWaitStats
+        Log ('检测到本机端口池拥塞 (10055，5037 TIME_WAIT: ' + $tw.Adb5037TimeWait + ' / 总 TIME_WAIT: ' + $tw.TotalTimeWait + ')，正在清理残留客户端并等待端口释放...')
+        $null = Clear-IdleAdbClients
+        Start-Sleep -Milliseconds 1500
+        $null = Invoke-Adb -ArgumentList @('start-server') -TimeoutMs 5000
+    }
+}
+
 function Start-AdbProcess([string[]]$ArgumentList) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = Get-AdbExePath
@@ -3256,17 +3325,25 @@ $script:isWindowClosing = $false
 $script:closeFlag = [hashtable]::Synchronized(@{ Value = $false })
 $script:logSessions = @{}
 $script:logTabs = @{}
-$script:isDevicePollBusy = $false
-$script:devicePollEpoch = 0
 $script:lastAdbDevicesSig = $null
 $script:knownDeviceEntries = @{}
 $script:deviceMonitorTimer = $null
+$script:deviceMonitorStats = [hashtable]::Synchronized(@{ AdbPid = 0 })
+$script:deviceMonitorStopFlag = $null
+$script:deviceMonitorQueue = $null
+$script:deviceMonitorSession = $null
+$script:pendingDeviceSnapshot = $null
+$script:lastManualRefreshUtc = [datetime]::MinValue
 $window.Add_Closing({
     $script:isWindowClosing = $true
     $script:closeFlag.Value = $true
     if ($script:scrcpyPoll) { $script:scrcpyPoll.Stop() }
     if ($script:wirelessDelay) { $script:wirelessDelay.Stop() }
-    if ($script:deviceMonitorTimer) { $script:deviceMonitorTimer.Stop() }
+    if (Get-Command Stop-DeviceMonitor -ErrorAction SilentlyContinue) {
+        Stop-DeviceMonitor
+    } elseif ($script:deviceMonitorTimer) {
+        $script:deviceMonitorTimer.Stop()
+    }
     if ($script:uiTimers) {
         foreach ($timer in @($script:uiTimers)) { $timer.Stop() }
     }
@@ -3454,127 +3531,374 @@ function Apply-DeviceSnapshot($devices, [object[]]$entries, [string]$sig, [strin
 }
 
 function Refresh-DeviceList([string]$PreferredSerial = $null) {
-    $script:devicePollEpoch++
+    $script:pendingDeviceSnapshot = $null
+    $script:lastManualRefreshUtc = [datetime]::UtcNow
     $snap = Get-DeviceSnapshot
     Apply-DeviceSnapshot -devices $snap.Devices -entries $snap.Entries -sig $snap.Sig -PreferredSerial $PreferredSerial
 }
 
-function Start-DeviceMonitorPoll {
-    if ($script:isWindowClosing -or $script:isDevicePollBusy -or $cmbDevices.IsDropDownOpen) { return }
-    $script:isDevicePollBusy = $true
-    $epoch = $script:devicePollEpoch
-    $lastSig = $script:lastAdbDevicesSig
-    $adbExe = Get-AdbExePath
+$script:DeviceTrackWorkerScript = {
+    param($adbPath, $initialSig, $initialProps, $stopFlag, $closeFlag, $eventQueue, $monitorStats)
 
-    try {
-        Start-UiWork -Work {
-            param($adbPath, $prevSig, $pollEpoch, $flag)
-            if ($flag.Value) { return @{ Changed = $false; Epoch = $pollEpoch } }
+    function Invoke-MonAdb([string]$exe, [string]$argStr, [int]$timeoutMs) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe
+        $psi.Arguments = $argStr
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        try {
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit($timeoutMs)) {
+                try { $p.Kill() } catch {}
+                try { $p.Dispose() } catch {}
+                return @{ Ok = $false; Out = ''; Err = 'timeout' }
+            }
+            try { [void][System.Threading.Tasks.Task]::WaitAll(@([System.Threading.Tasks.Task]$outTask, [System.Threading.Tasks.Task]$errTask), 500) } catch {}
+            $out = ''
+            $err = ''
+            try { $out = $outTask.Result } catch {}
+            try { $err = $errTask.Result } catch {}
+            $code = $p.ExitCode
+            $p.Dispose()
+            return @{
+                Ok  = ($code -eq 0)
+                Out = $(if ($out) { $out } else { '' })
+                Err = $(if ($err) { $err.Trim() } else { '' })
+            }
+        } catch {
+            return @{ Ok = $false; Out = ''; Err = $_.Exception.Message }
+        }
+    }
 
-            function Invoke-BgAdb([string]$exe, [string]$argStr, [int]$timeoutMs) {
-                $psi = New-Object System.Diagnostics.ProcessStartInfo
-                $psi.FileName = $exe
-                $psi.Arguments = $argStr
-                $psi.UseShellExecute = $false
-                $psi.CreateNoWindow = $true
-                $psi.RedirectStandardOutput = $true
-                $psi.RedirectStandardError = $true
-                try {
-                    $p = [System.Diagnostics.Process]::Start($psi)
-                    $outTask = $p.StandardOutput.ReadToEndAsync()
-                    $errTask = $p.StandardError.ReadToEndAsync()
-                    if (-not $p.WaitForExit($timeoutMs)) {
-                        try { $p.Kill() } catch {}
-                        try { $p.Dispose() } catch {}
-                        return @{ Ok = $false; Out = '' }
-                    }
-                    try { [void][System.Threading.Tasks.Task]::WaitAll(@([System.Threading.Tasks.Task]$outTask, [System.Threading.Tasks.Task]$errTask), 500) } catch {}
-                    $out = ''
-                    try { $out = $outTask.Result } catch {}
-                    $code = $p.ExitCode
-                    $p.Dispose()
-                    return @{ Ok = ($code -eq 0); Out = $(if ($out) { $out } else { '' }) }
-                } catch {
-                    return @{ Ok = $false; Out = '' }
+    function Read-TrackExactBytes($stream, [int]$count, $proc, $stopFlag, $closeFlag) {
+        if ($count -eq 0) { return [byte[]]@() }
+        $buf = New-Object byte[] $count
+        $offset = 0
+        while ($offset -lt $count) {
+            if ($stopFlag.Value -or $closeFlag.Value) { return $null }
+            $task = $stream.ReadAsync($buf, $offset, ($count - $offset))
+            while (-not $task.Wait(150)) {
+                if ($stopFlag.Value -or $closeFlag.Value) { return $null }
+                if ($proc.HasExited) {
+                    if ($task.Wait(50)) { break }
+                    return $null
                 }
             }
+            $n = 0
+            try { $n = $task.Result } catch { return $null }
+            if ($n -le 0) { return $null }
+            $offset += $n
+        }
+        return $buf
+    }
 
-            $devRes = Invoke-BgAdb $adbPath 'devices' 4000
-            if (-not $devRes.Ok) {
-                return @{ Changed = $false; Error = $true; Epoch = $pollEpoch }
-            }
+    $propCache = @{}
+    if ($initialProps) {
+        foreach ($k in $initialProps.Keys) {
+            $propCache[$k] = $initialProps[$k]
+        }
+    }
 
-            $entries = @()
-            foreach ($rawLine in ($devRes.Out -split '\r?\n')) {
-                $line = $rawLine.Trim()
-                if (-not $line -or $line.StartsWith('*') -or $line -like 'List of devices*') { continue }
-                if ($line -match '^(\S+)\s+(device|unauthorized|offline|recovery|sideload)$') {
-                    $entries += [pscustomobject]@{
-                        Serial = $matches[1]
-                        State  = $matches[2]
+    $lastSig = $initialSig
+    $errStreak = 0
+
+    while (-not $stopFlag.Value -and -not $closeFlag.Value) {
+        $proc = $null
+        $errTask = $null
+        $protocolErr = ''
+        $startedAt = [datetime]::UtcNow
+
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $adbPath
+            $psi.Arguments = 'track-devices'
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $monitorStats.AdbPid = $proc.Id
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $baseStream = $proc.StandardOutput.BaseStream
+
+            while (-not $stopFlag.Value -and -not $closeFlag.Value) {
+                $hdrBytes = Read-TrackExactBytes $baseStream 4 $proc $stopFlag $closeFlag
+                if ($null -eq $hdrBytes) { break }
+
+                $hdrStr = [System.Text.Encoding]::ASCII.GetString($hdrBytes)
+                if ($hdrStr -notmatch '^[0-9a-fA-F]{4}$') {
+                    $protocolErr = ('unexpected track-devices header: ' + $hdrStr)
+                    break
+                }
+
+                $payloadLen = [Convert]::ToInt32($hdrStr, 16)
+                $payload = ''
+                if ($payloadLen -gt 0) {
+                    $payBytes = Read-TrackExactBytes $baseStream $payloadLen $proc $stopFlag $closeFlag
+                    if ($null -eq $payBytes) { break }
+                    $payload = [System.Text.Encoding]::UTF8.GetString($payBytes)
+                }
+
+                $frameUtc = [datetime]::UtcNow
+                $entries = @()
+                foreach ($rawLine in ($payload -split '\r?\n')) {
+                    $line = $rawLine.Trim()
+                    if (-not $line) { continue }
+                    if ($line -match '^(\S+)\s+(device|unauthorized|offline|recovery|sideload|authorizing|no permissions)$') {
+                        $entries += [pscustomobject]@{
+                            Serial = $matches[1]
+                            State  = $matches[2]
+                        }
                     }
                 }
-            }
 
-            $sig = if ($entries.Count -gt 0) {
-                (($entries | Sort-Object { $_.Serial } | ForEach-Object { $_.Serial + '|' + $_.State }) -join ';')
-            } else { '' }
+                $sig = if ($entries.Count -gt 0) {
+                    (($entries | Sort-Object { $_.Serial } | ForEach-Object { $_.Serial + '|' + $_.State }) -join ';')
+                } else { '' }
 
-            if ($null -ne $prevSig -and $sig -eq $prevSig) {
-                return @{ Changed = $false; Sig = $sig; Epoch = $pollEpoch }
-            }
+                if ($null -ne $lastSig -and $sig -eq $lastSig) {
+                    $errStreak = 0
+                    continue
+                }
+                $lastSig = $sig
 
-            $onlineRaw = @()
-            foreach ($e in $entries) {
-                if ($flag.Value) { return @{ Changed = $false; Epoch = $pollEpoch } }
-                if ($e.State -eq 'device') {
+                $onlineSerials = @{}
+                foreach ($e in $entries) {
+                    if ($e.State -eq 'device') { $onlineSerials[$e.Serial] = $true }
+                }
+                foreach ($cachedKey in @($propCache.Keys)) {
+                    if (-not $onlineSerials.ContainsKey($cachedKey)) {
+                        $propCache.Remove($cachedKey)
+                    }
+                }
+
+                $onlineRaw = @()
+                $portErrDuringProp = ''
+                foreach ($e in $entries) {
+                    if ($stopFlag.Value -or $closeFlag.Value) { break }
+                    if ($e.State -ne 'device') { continue }
+
                     $s = $e.Serial
+                    if ($propCache.ContainsKey($s)) {
+                        $cached = $propCache[$s]
+                        $onlineRaw += [pscustomobject]@{
+                            Serial = $s
+                            Model  = $cached.Model
+                            OS     = $cached.OS
+                        }
+                        continue
+                    }
+
                     $qArg = if ($s -match '[\s"]') { '"' + ($s -replace '"', '\"') + '"' } else { $s }
-                    $mRes = Invoke-BgAdb $adbPath ('-s ' + $qArg + ' shell getprop ro.product.model') 2000
-                    $oRes = Invoke-BgAdb $adbPath ('-s ' + $qArg + ' shell getprop ro.build.version.release') 2000
+                    $propRes = Invoke-MonAdb $adbPath ('-s ' + $qArg + ' shell "getprop ro.product.model; echo __DroidOps_SEP__; getprop ro.build.version.release"') 2500
+                    $model = ''
+                    $os = ''
+                    if ($propRes.Ok) {
+                        $parts = $propRes.Out -split '__DroidOps_SEP__', 2
+                        if ($parts.Count -ge 1 -and $parts[0]) { $model = $parts[0].Trim() }
+                        if ($parts.Count -ge 2 -and $parts[1]) { $os = $parts[1].Trim() }
+                        $propCache[$s] = @{ Model = $model; OS = $os }
+                    } elseif ($propRes.Err -match '10055|缓冲区空间不足|队列已满|cannot connect to 127\.0\.0\.1:5037|cannot connect to daemon') {
+                        $portErrDuringProp = $propRes.Err
+                    }
+
                     $onlineRaw += [pscustomobject]@{
                         Serial = $s
-                        Model  = if ($mRes.Ok) { $mRes.Out.Trim() } else { '' }
-                        OS     = if ($oRes.Ok) { $oRes.Out.Trim() } else { '' }
+                        Model  = $model
+                        OS     = $os
                     }
                 }
-            }
 
-            return @{
-                Changed   = $true
-                Sig       = $sig
-                Epoch     = $pollEpoch
-                Entries   = $entries
-                OnlineRaw = $onlineRaw
-            }
-        } -ArgumentList @($adbExe, $lastSig, $epoch, $script:closeFlag) -OnUi {
-            param($res)
-            $script:isDevicePollBusy = $false
-            if ($script:isWindowClosing -or -not $res -or $res.Error) { return }
-            if ($res.Epoch -ne $script:devicePollEpoch) { return }
-            if (-not $res.Changed) { return }
-            if ($cmbDevices.IsDropDownOpen) { return }
+                if ($stopFlag.Value -or $closeFlag.Value) { break }
 
-            $built = @()
-            foreach ($r in @($res.OnlineRaw)) {
-                $built += (New-DeviceObject -serial $r.Serial -model $r.Model -os $r.OS)
+                if ($portErrDuringProp) {
+                    $eventQueue.Enqueue(@{
+                        Type            = 'TrackError'
+                        IsPortExhausted = $true
+                        ErrText         = $portErrDuringProp
+                        Notify          = $true
+                    })
+                }
+
+                $errStreak = 0
+                $eventQueue.Enqueue(@{
+                    Type      = 'Snapshot'
+                    Sig       = $sig
+                    FrameUtc  = $frameUtc
+                    Entries   = $entries
+                    OnlineRaw = $onlineRaw
+                })
             }
-            $sorted = Sort-DeviceObjects $built
-            Apply-DeviceSnapshot -devices $sorted -entries @($res.Entries) -sig $res.Sig -FromMonitor
+        } catch {
+            if (-not $protocolErr) { $protocolErr = $_.Exception.Message }
+        } finally {
+            $monitorStats.AdbPid = 0
+            $errText = $protocolErr
+            if ($errTask) {
+                try {
+                    if ($errTask.Wait(300) -and $errTask.Result) {
+                        $stderrTrim = $errTask.Result.Trim()
+                        if ($stderrTrim) {
+                            $errText = if ($errText) { $errText + ' | ' + $stderrTrim } else { $stderrTrim }
+                        }
+                    }
+                } catch {}
+            }
+            if ($proc) {
+                try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+                try { $proc.Dispose() } catch {}
+            }
         }
-    } catch {
-        $script:isDevicePollBusy = $false
+
+        if ($stopFlag.Value -or $closeFlag.Value) { break }
+
+        $lastSig = $null
+        $errStreak++
+        $isPortExhausted = ($errText -match '10055|缓冲区空间不足|队列已满|cannot connect to 127\.0\.0\.1:5037|cannot connect to daemon')
+        $uptimeMs = ([datetime]::UtcNow - $startedAt).TotalMilliseconds
+        $notifyNow = ($errStreak -eq 1 -or ($errStreak % 5) -eq 0 -or ($isPortExhausted -and ($errStreak % 3) -eq 1))
+        if ($uptimeMs -gt 3000 -and -not $isPortExhausted -and -not $errText) {
+            $notifyNow = $false
+        }
+
+        $eventQueue.Enqueue(@{
+            Type            = 'TrackError'
+            IsPortExhausted = $isPortExhausted
+            ErrText         = $errText
+            Notify          = $notifyNow
+        })
+
+        $waitMs = if ($isPortExhausted) { 4000 } else { [Math]::Min(4000, 800 * [Math]::Min($errStreak, 5)) }
+        $waited = 0
+        while ($waited -lt $waitMs -and -not $stopFlag.Value -and -not $closeFlag.Value) {
+            [System.Threading.Thread]::Sleep(150)
+            $waited += 150
+        }
     }
 }
 
+function Stop-DeviceMonitor {
+    if ($script:deviceMonitorTimer) {
+        try { $script:deviceMonitorTimer.Stop() } catch {}
+        $script:deviceMonitorTimer = $null
+    }
+    if ($script:deviceMonitorStopFlag) {
+        $script:deviceMonitorStopFlag.Value = $true
+    }
+    $monPid = 0
+    if ($script:deviceMonitorStats -and $script:deviceMonitorStats.AdbPid) {
+        $monPid = [int]$script:deviceMonitorStats.AdbPid
+        $script:deviceMonitorStats.AdbPid = 0
+    }
+    if ($monPid -gt 0) {
+        try {
+            $p = [System.Diagnostics.Process]::GetProcessById($monPid)
+            if ($p -and -not $p.HasExited) { $p.Kill() }
+            if ($p) { $p.Dispose() }
+        } catch {}
+    }
+    $sess = $script:deviceMonitorSession
+    $script:deviceMonitorSession = $null
+    if ($sess) {
+        try { $null = $sess.Handle.AsyncWaitHandle.WaitOne(1200) } catch {}
+        try { $sess.PS.EndInvoke($sess.Handle) } catch {}
+        try { $sess.PS.Dispose() } catch {}
+        try { $sess.Runspace.Close() } catch {}
+        try { $sess.Runspace.Dispose() } catch {}
+    }
+    $script:pendingDeviceSnapshot = $null
+}
+
 function Start-DeviceMonitor {
-    if ($script:deviceMonitorTimer) { return }
+    if ($script:deviceMonitorSession -or $script:isWindowClosing) { return }
+
+    $adbExe = Get-AdbExePath
+    $initialProps = @{}
+    if ($cmbDevices.ItemsSource) {
+        foreach ($d in @($cmbDevices.ItemsSource)) {
+            if ($d -and $d.Serial) {
+                $initialProps[$d.Serial] = @{ Model = $d.Model; OS = $d.OS }
+            }
+        }
+    }
+
+    $stopFlag = [hashtable]::Synchronized(@{ Value = $false })
+    $queue = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
+    $script:deviceMonitorStats.AdbPid = 0
+    $script:deviceMonitorStopFlag = $stopFlag
+    $script:deviceMonitorQueue = $queue
+
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = [System.Threading.ApartmentState]::MTA
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($script:DeviceTrackWorkerScript)
+    [void]$ps.AddArgument($adbExe)
+    [void]$ps.AddArgument($script:lastAdbDevicesSig)
+    [void]$ps.AddArgument($initialProps)
+    [void]$ps.AddArgument($stopFlag)
+    [void]$ps.AddArgument($script:closeFlag)
+    [void]$ps.AddArgument($queue)
+    [void]$ps.AddArgument($script:deviceMonitorStats)
+    $handle = $ps.BeginInvoke()
+
+    $script:deviceMonitorSession = @{
+        Runspace = $rs
+        PS       = $ps
+        Handle   = $handle
+    }
+
     $timer = New-Object System.Windows.Threading.DispatcherTimer
-    $timer.Interval = [TimeSpan]::FromMilliseconds(1500)
+    $timer.Interval = [TimeSpan]::FromMilliseconds(150)
     if (-not $script:uiTimers) { $script:uiTimers = New-Object System.Collections.ArrayList }
     [void]$script:uiTimers.Add($timer)
     $timer.Add_Tick({
-        Start-DeviceMonitorPoll
+        if ($script:isWindowClosing -or -not $script:deviceMonitorQueue) { return }
+
+        $item = $null
+        $latestSnap = $null
+        while ($script:deviceMonitorQueue.TryDequeue([ref]$item)) {
+            if (-not $item) { continue }
+            if ($item.Type -eq 'TrackError') {
+                if ($item.IsPortExhausted -or $item.Notify) {
+                    $killed = Clear-IdleAdbClients
+                    if ($item.Notify) {
+                        $tw = Get-TimeWaitStats
+                        if ($item.IsPortExhausted) {
+                            Log ('[设备监听] ADB 端口 5037 连接受限 (TIME_WAIT: ' + $tw.Adb5037TimeWait + ' / 总计: ' + $tw.TotalTimeWait + ')，已清理空闲 adb 客户端 ' + $killed + ' 个，4 秒后自动重连。')
+                        } elseif ($item.ErrText) {
+                            Log ('[设备监听] track-devices 连接中断，已清理空闲 adb 客户端 ' + $killed + ' 个，正在自动重连：' + $item.ErrText)
+                        }
+                    }
+                }
+            } elseif ($item.Type -eq 'Snapshot') {
+                if ($item.FrameUtc -ge $script:lastManualRefreshUtc) {
+                    $latestSnap = $item
+                }
+            }
+        }
+
+        if ($latestSnap) {
+            $script:pendingDeviceSnapshot = $latestSnap
+        }
+        if ($script:pendingDeviceSnapshot -and -not $cmbDevices.IsDropDownOpen) {
+            $snapToApply = $script:pendingDeviceSnapshot
+            $script:pendingDeviceSnapshot = $null
+            if ($null -eq $script:lastAdbDevicesSig -or $snapToApply.Sig -ne $script:lastAdbDevicesSig) {
+                $built = @()
+                foreach ($r in @($snapToApply.OnlineRaw)) {
+                    $built += (New-DeviceObject -serial $r.Serial -model $r.Model -os $r.OS)
+                }
+                $sorted = Sort-DeviceObjects $built
+                Apply-DeviceSnapshot -devices $sorted -entries @($snapToApply.Entries) -sig $snapToApply.Sig -FromMonitor
+            }
+        }
     })
     $script:deviceMonitorTimer = $timer
     $timer.Start()
@@ -3973,6 +4297,21 @@ function Stop-LogSession([string]$SessionKey, [switch]$WaitForExit, [switch]$Sil
         return
     }
 
+    if ($session.Stats) {
+        foreach ($pidKey in @('ProbePid', 'LogcatPid')) {
+            $childPid = 0
+            try { $childPid = [int]$session.Stats[$pidKey] } catch { $childPid = 0 }
+            if ($childPid -gt 0) {
+                try {
+                    $cp = [System.Diagnostics.Process]::GetProcessById($childPid)
+                    if ($cp -and -not $cp.HasExited) { $cp.Kill() }
+                    if ($cp) { $cp.Dispose() }
+                } catch {}
+                $session.Stats[$pidKey] = 0
+            }
+        }
+    }
+
     if ($session.Async) {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         while (-not $session.Async.IsCompleted -and $sw.ElapsedMilliseconds -lt 1000) {
@@ -4011,6 +4350,28 @@ $script:BackgroundLogWorkerScript = {
         return '"' + $e + '"'
     }
     function Join-Args([string[]]$arr) { ($arr | ForEach-Object { Quote-Arg $_ }) -join ' ' }
+
+    function Test-PortExhaustedText([string]$text) {
+        if (-not $text) { return $false }
+        return ($text -match '10055|缓冲区空间不足|队列已满|cannot connect to 127\.0\.0\.1:5037|cannot connect to daemon')
+    }
+
+    function Get-Bg5037TimeWaitCount {
+        try {
+            $conns = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpConnections()
+            $total = 0
+            $p5037 = 0
+            foreach ($c in $conns) {
+                if ($c.State -eq [System.Net.NetworkInformation.TcpState]::TimeWait) {
+                    $total++
+                    if ($c.RemoteEndPoint.Port -eq 5037 -or $c.LocalEndPoint.Port -eq 5037) { $p5037++ }
+                }
+            }
+            return @{ Total = $total; Port5037 = $p5037 }
+        } catch {
+            return @{ Total = 0; Port5037 = 0 }
+        }
+    }
 
     function Invoke-BgAdbQuick([string[]]$adbArgs) {
         if (Should-Stop) { return @{ Status = 'Stopped'; Out = '' } }
@@ -4060,92 +4421,110 @@ $script:BackgroundLogWorkerScript = {
         }
     }
 
-    function Find-PidInText([string]$text, [string]$preferredPid = '') {
-        if (-not $text) { return $null }
-        $pids = New-Object System.Collections.Generic.List[string]
-        foreach ($rawLine in ($text -split '\r?\n')) {
-            $line = $rawLine.Trim()
-            if ($line -match '^[\d\s]+$') {
-                foreach ($m in [regex]::Matches($line, '\b\d+\b')) {
-                    if (-not $pids.Contains($m.Value)) { $pids.Add($m.Value) }
-                }
-            }
-        }
-        if ($pids.Count -eq 0) { return $null }
-        if ($preferredPid -and $pids.Contains($preferredPid)) { return $preferredPid }
-        return $pids[0]
+    function Build-PidProbeShellCmd([string]$targetPkg, [string]$lastKnownPid) {
+        $qPkg = Quote-Sh $targetPkg
+        $escRegexPkg = $targetPkg -replace '([\\.^$|?*+(){}\[\]])', '\$1'
+        $escSedPkg = $escRegexPkg -replace '[/&]', '\\$&'
+        $qEscPkg = Quote-Sh $escSedPkg
+        $qLast = Quote-Sh $(if ($lastKnownPid -match '^\d+$') { $lastKnownPid } else { '' })
+        return (
+            "set -f; PKG=$qPkg; EPKG=$qEscPkg; last=$qLast; tick=0; " +
+            'while true; do ' +
+            'p=$(pidof "$PKG" 2>/dev/null); ' +
+            'if [ -z "$p" ] && [ -n "$last" ] && [ -r "/proc/$last/cmdline" ]; then ' +
+            'st=$(cat "/proc/$last/stat" 2>/dev/null); ' +
+            'if [ -n "$st" ]; then case "$st" in *") Z "*) ;; *) ' +
+            'cmd=$(tr ''\0'' '' '' <"/proc/$last/cmdline" 2>/dev/null || cat "/proc/$last/cmdline" 2>/dev/null); ' +
+            'case " $cmd " in *" $PKG "*) p="$last" ;; esac ;; esac; fi; fi; ' +
+            'if [ -z "$p" ]; then ' +
+            'p=$( (ps -A -o PID=,NAME= 2>/dev/null || ps -A 2>/dev/null || ps 2>/dev/null) | while read -r line; do ' +
+            'lasttok=""; for tok in $line; do lasttok="$tok"; done; ' +
+            'if [ "$lasttok" = "$PKG" ]; then set -- $line; pid=""; ' +
+            'case "$1" in ''''|*[!0-9]*) case "$2" in ''''|*[!0-9]*) ;; *) pid="$2" ;; esac ;; *) pid="$1" ;; esac; ' +
+            'if [ -n "$pid" ]; then echo "$pid"; fi; fi; done); fi; ' +
+            'if [ -z "$p" ] && [ "$tick" -eq 0 ]; then ' +
+            'p=$(dumpsys activity lru 2>/dev/null | sed -n -e "s/.* \([0-9][0-9]*\):${EPKG}[/ ].*/\1/p" -e "s/^\([0-9][0-9]*\):${EPKG}[/ ].*/\1/p" -e "s/.* \([0-9][0-9]*\):${EPKG}\$/\1/p" | head -n 1); fi; ' +
+            'sel=""; if [ -n "$p" ]; then for cand in $p; do case "$cand" in ''''|*[!0-9]*) ;; *) ' +
+            'if [ "$cand" = "$last" ]; then sel="$cand"; break; fi; ' +
+            'if [ -z "$sel" ]; then sel="$cand"; fi ;; esac; done; fi; ' +
+            'last="$sel"; tick=$(( (tick + 1) % 4 )); ' +
+            'echo "PID:$last" || exit 0; ' +
+            '(sleep 0.4 2>/dev/null || sleep 1) || exit 0; ' +
+            'done'
+        )
     }
 
-    function Find-PidFromAmsAndPs([string]$text, [string]$preferredPid = '') {
-        if (-not $text) { return $null }
-        $pids = New-Object System.Collections.Generic.List[string]
-        $escPkg = [regex]::Escape($pkg)
-        $inPs = $false
-        foreach ($rawLine in ($text -split '\r?\n')) {
-            $line = $rawLine.Trim()
-            if (-not $line) { continue }
-            if ($line -eq '===PS===') { $inPs = $true; continue }
-            if (-not $inPs) {
-                if ($line -match ('(?:\s|^)(\d+):' + $escPkg + '(?:/|\s|$)')) {
-                    if (-not $pids.Contains($matches[1])) { $pids.Add($matches[1]) }
-                }
-            } else {
-                $tokens = $line -split '\s+'
-                if ($tokens.Count -ge 2 -and $tokens[-1] -eq $pkg) {
-                    $candidate = if ($tokens[0] -match '^\d+$') { $tokens[0] } elseif ($tokens[1] -match '^\d+$') { $tokens[1] } else { $null }
-                    if ($candidate -and -not $pids.Contains($candidate)) { $pids.Add($candidate) }
-                }
-            }
+    function Start-TrackedAdbProc([string[]]$adbArgs, [string]$statKey) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $adbExe
+        $psi.Arguments = Join-Args $adbArgs
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $stats[$statKey] = $p.Id
+        $errTask = $p.StandardError.ReadToEndAsync()
+        return @{
+            Proc    = $p
+            ErrTask = $errTask
         }
-        if ($pids.Count -eq 0) { return $null }
-        if ($preferredPid -and $pids.Contains($preferredPid)) { return $preferredPid }
-        return $pids[0]
     }
 
-    function Test-PidMatchesPackage([string]$pidText) {
-        if ($pidText -notmatch '^\d+$') { return @{ State = 'NotRunning' } }
-        $cmd = "if [ -r /proc/$pidText/cmdline ]; then cat /proc/$pidText/cmdline 2>/dev/null; echo; cat /proc/$pidText/stat 2>/dev/null; fi"
-        $res = Invoke-BgAdbQuick @('-s', $serial, 'shell', $cmd)
-        if ($res.Status -eq 'Stopped') { return @{ State = 'Stopped' } }
-        if ($res.Status -eq 'AdbError') { return @{ State = 'AdbError'; Error = $res.Error } }
-        $lines = @($res.Out -split '\r?\n')
-        $cmdline = if ($lines.Count -ge 1) { ($lines[0].Replace([char]0, ' ')).Trim() } else { '' }
-        $statLine = if ($lines.Count -ge 2) { $lines[1].Trim() } else { '' }
-        $pkgPattern = '(?:^|\s)' + [regex]::Escape($pkg) + '(?:\s|$)'
-        if ($cmdline -match $pkgPattern -and $statLine -notmatch '\)\s+Z\b') {
-            return @{ State = 'Alive'; Pid = $pidText }
+    function Stop-TrackedAdbProc($wrap, [string]$statKey) {
+        $stats[$statKey] = 0
+        if (-not $wrap) { return '' }
+        $proc = $wrap.Proc
+        $errTask = $wrap.ErrTask
+        if ($proc) {
+            try {
+                if (-not $proc.HasExited) { $proc.Kill() }
+                $proc.WaitForExit(1000) | Out-Null
+            } catch {}
         }
-        return @{ State = 'NotRunning' }
+        $errText = ''
+        if ($errTask) {
+            try {
+                if ($errTask.Wait(300) -and $errTask.Result) {
+                    $errText = $errTask.Result.Trim()
+                }
+            } catch {}
+        }
+        if ($proc) {
+            try { $proc.Dispose() } catch {}
+        }
+        return $errText
     }
 
-    function Get-TargetPidState([string]$knownPid) {
-        $res = Invoke-BgAdbQuick @('-s', $serial, 'shell', 'pidof', (Quote-Sh $pkg))
-        if ($res.Status -eq 'Stopped') { return @{ State = 'Stopped' } }
-        if ($res.Status -eq 'AdbError') { return @{ State = 'AdbError'; Error = $res.Error } }
-        $found = Find-PidInText $res.Out $knownPid
-        if ($found) { return @{ State = 'Alive'; Pid = $found } }
-
-        if ($knownPid) {
-            $procCheck = Test-PidMatchesPackage $knownPid
-            if ($procCheck.State -ne 'NotRunning') { return $procCheck }
+    function Start-LogcatProc([string]$targetPid) {
+        $adbArgs = if ($mode -eq 'Global') {
+            @('-s', $serial, 'logcat', '-v', 'time')
+        } else {
+            @('-s', $serial, 'logcat', ('--pid=' + $targetPid), '-v', 'time')
         }
+        return (Start-TrackedAdbProc $adbArgs 'LogcatPid')
+    }
 
-        $fallbackCmd = "dumpsys activity lru 2>/dev/null; echo '===PS==='; (ps -A -o PID=,NAME= 2>/dev/null || ps -A 2>/dev/null || ps 2>/dev/null)"
-        $res2 = Invoke-BgAdbQuick @('-s', $serial, 'shell', $fallbackCmd)
-        if ($res2.Status -eq 'Stopped') { return @{ State = 'Stopped' } }
-        if ($res2.Status -eq 'AdbError') { return @{ State = 'AdbError'; Error = $res2.Error } }
-        $found2 = Find-PidFromAmsAndPs $res2.Out $knownPid
-        if ($found2) { return @{ State = 'Alive'; Pid = $found2 } }
-        return @{ State = 'NotRunning' }
+    function Start-PidProbeProc([string]$lastKnownPid) {
+        $shCmd = Build-PidProbeShellCmd $pkg $lastKnownPid
+        return (Start-TrackedAdbProc @('-s', $serial, 'shell', $shCmd) 'ProbePid')
     }
 
     function Try-RecoverAdbConnection {
-        if (Should-Stop) { return $false }
+        if (Should-Stop) { return @{ Ok = $false; PortExhausted = $false; Error = '' } }
         if ($serial -match '^\d+\.\d+\.\d+\.\d+:\d+$') {
-            $null = Invoke-BgAdbQuick @('connect', $serial)
+            $cRes = Invoke-BgAdbQuick @('connect', $serial)
+            if ($cRes.Status -eq 'AdbError' -and (Test-PortExhaustedText $cRes.Error)) {
+                return @{ Ok = $false; PortExhausted = $true; Error = $cRes.Error }
+            }
         }
         $devRes = Invoke-BgAdbQuick @('devices')
-        if ($devRes.Status -ne 'Ok' -or -not $devRes.Out) { return $false }
+        if ($devRes.Status -ne 'Ok' -or -not $devRes.Out) {
+            $isPe = ($devRes.Status -eq 'AdbError' -and (Test-PortExhaustedText $devRes.Error))
+            return @{ Ok = $false; PortExhausted = $isPe; Error = $(if ($devRes.Error) { $devRes.Error } else { '' }) }
+        }
 
         $onlineSerials = New-Object System.Collections.Generic.List[string]
         foreach ($rawLine in ($devRes.Out -split '\r?\n')) {
@@ -4153,46 +4532,24 @@ $script:BackgroundLogWorkerScript = {
                 $onlineSerials.Add($matches[1])
             }
         }
-        if ($onlineSerials.Contains($serial)) { return $true }
+        if ($onlineSerials.Contains($serial)) {
+            return @{ Ok = $true; PortExhausted = $false; Error = '' }
+        }
 
         if ($hwSerial) {
             foreach ($cand in $onlineSerials) {
-                if (Should-Stop) { return $false }
+                if (Should-Stop) { return @{ Ok = $false; PortExhausted = $false; Error = '' } }
                 $hwCheck = Invoke-BgAdbQuick @('-s', $cand, 'shell', 'getprop', 'ro.serialno')
                 if ($hwCheck.Status -eq 'Ok' -and $hwCheck.Out.Trim() -eq $hwSerial) {
                     $script:serial = $cand
                     Emit-Log ('检测到同一设备通过新通道重连 (' + $script:serial + ')，继续抓包...')
-                    return $true
+                    return @{ Ok = $true; PortExhausted = $false; Error = '' }
+                } elseif ($hwCheck.Status -eq 'AdbError' -and (Test-PortExhaustedText $hwCheck.Error)) {
+                    return @{ Ok = $false; PortExhausted = $true; Error = $hwCheck.Error }
                 }
             }
         }
-        return $false
-    }
-
-    function Start-LogcatProc([string]$targetPid) {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $adbExe
-        $adbArgs = if ($mode -eq 'Global') {
-            @('-s', $serial, 'logcat', '-v', 'time')
-        } else {
-            @('-s', $serial, 'logcat', ('--pid=' + $targetPid), '-v', 'time')
-        }
-        $psi.Arguments = Join-Args $adbArgs
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $false
-        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-        return [System.Diagnostics.Process]::Start($psi)
-    }
-
-    function Stop-LogcatProc($proc) {
-        if (-not $proc) { return }
-        try {
-            if (-not $proc.HasExited) { $proc.Kill() }
-            $proc.WaitForExit(1000) | Out-Null
-        } catch {}
-        try { $proc.Dispose() } catch {}
+        return @{ Ok = $false; PortExhausted = $false; Error = '' }
     }
 
     $logDir = Split-Path -Parent $logPath
@@ -4202,8 +4559,10 @@ $script:BackgroundLogWorkerScript = {
 
     $fs = $null
     $writer = $null
-    $logcatProc = $null
+    $logWrap = $null
     $readTask = $null
+    $probeWrap = $null
+    $probeReadTask = $null
 
     try {
         $fs = New-Object System.IO.FileStream($logPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
@@ -4215,32 +4574,46 @@ $script:BackgroundLogWorkerScript = {
         $missCount = 0
         $adbOfflineNotified = $false
         $adbWasOffline = $false
+        $adbPortExhausted = $false
         $lineCount = 0
-        $pollSw = [System.Diagnostics.Stopwatch]::StartNew()
         $recoverySw = [System.Diagnostics.Stopwatch]::StartNew()
+        $logcatRetrySw = [System.Diagnostics.Stopwatch]::StartNew()
+        $logcatWaitMs = 0
 
         if ($mode -eq 'Global') {
             Emit-Log ('全局日志开始写入: ' + $logPath)
             Emit-Log ('监测设备: ' + $serial)
-            $logcatProc = Start-LogcatProc ''
-            $readTask = $logcatProc.StandardOutput.ReadLineAsync()
-        } elseif ($currentPid) {
-            $stats.CurrentPid = $currentPid
-            Emit-Log ('日志文件路径: ' + $logPath)
-            Emit-Log ('监测目标: ' + $pkg + ' (设备: ' + $serial + ')')
-            Emit-Log ('已捕获初始 PID: ' + $currentPid + '，开始写入日志...')
-            $logcatProc = Start-PidLogcat $currentPid
-            $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+            $logWrap = Start-LogcatProc ''
+            $readTask = $logWrap.Proc.StandardOutput.ReadLineAsync()
         } else {
-            Emit-Log ('日志文件路径: ' + $logPath)
-            Emit-Log ('监测目标: ' + $pkg + ' (设备: ' + $serial + ')')
-            Emit-Log '等待应用启动以获取 PID...'
+            $probeWrap = Start-PidProbeProc $(if ($currentPid) { $currentPid } else { '' })
+            $probeReadTask = $probeWrap.Proc.StandardOutput.ReadLineAsync()
+            if ($currentPid) {
+                $stats.CurrentPid = $currentPid
+                Emit-Log ('日志文件路径: ' + $logPath)
+                Emit-Log ('监测目标: ' + $pkg + ' (设备: ' + $serial + ')')
+                Emit-Log ('已捕获初始 PID: ' + $currentPid + '，开始写入日志...')
+                $logWrap = Start-LogcatProc $currentPid
+                $readTask = $logWrap.Proc.StandardOutput.ReadLineAsync()
+            } else {
+                Emit-Log ('日志文件路径: ' + $logPath)
+                Emit-Log ('监测目标: ' + $pkg + ' (设备: ' + $serial + ')')
+                Emit-Log '等待应用启动以获取 PID...'
+            }
         }
 
         while (-not (Should-Stop)) {
-            if ($readTask) {
+            $waitTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+            if ($readTask) { [void]$waitTasks.Add([System.Threading.Tasks.Task]$readTask) }
+            if ($probeReadTask) { [void]$waitTasks.Add([System.Threading.Tasks.Task]$probeReadTask) }
+            if ($waitTasks.Count -gt 0) {
+                try { [void][System.Threading.Tasks.Task]::WaitAny($waitTasks.ToArray(), 100) } catch {}
+            } else {
+                Start-Sleep -Milliseconds 100
+            }
+
+            if ($readTask -and $readTask.IsCompleted) {
                 try {
-                    [void]$readTask.Wait(100)
                     $batchCount = 0
                     while ($readTask -and $readTask.IsCompleted -and $batchCount -lt 200 -and -not (Should-Stop)) {
                         $line = $readTask.Result
@@ -4252,135 +4625,208 @@ $script:BackgroundLogWorkerScript = {
                         $lineCount++
                         $stats.Lines = $lineCount
                         $batchCount++
-                        $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+                        $readTask = $logWrap.Proc.StandardOutput.ReadLineAsync()
                     }
                 } catch {
                     $readTask = $null
                 }
-            } else {
-                Start-Sleep -Milliseconds 100
             }
 
             if (Should-Stop) { break }
 
             if ($mode -eq 'Global') {
-                if (-not $logcatProc -or $logcatProc.HasExited) {
-                    if ($logcatProc) {
-                        Stop-LogcatProc $logcatProc
-                        $logcatProc = $null
+                if (-not $logWrap -or -not $readTask -or $logWrap.Proc.HasExited) {
+                    if ($logWrap) {
+                        $logErr = Stop-TrackedAdbProc $logWrap 'LogcatPid'
+                        $logWrap = $null
                         $readTask = $null
+                        if (Test-PortExhaustedText $logErr) {
+                            $adbPortExhausted = $true
+                            $stats.NeedsIdleCleanup = $true
+                        }
                     }
                     $stats.AdbOffline = $true
+                    $retryWaitMs = if ($adbPortExhausted) { 4000 } else { 1500 }
                     if (-not $adbOfflineNotified) {
-                        Emit-Log 'ADB 连接断开，等待重连...'
+                        if ($adbPortExhausted) {
+                            $tw = Get-Bg5037TimeWaitCount
+                            Emit-Log ('ADB 端口 5037 连接受限 (TIME_WAIT: ' + $tw.Port5037 + ' / 总计: ' + $tw.Total + ')，暂停 4 秒等待端口释放并清理空闲客户端...')
+                        } else {
+                            Emit-Log 'ADB 连接断开，等待重连...'
+                        }
                         $adbOfflineNotified = $true
                         $recoverySw.Restart()
-                    } elseif ($recoverySw.ElapsedMilliseconds -ge 1500) {
+                    } elseif ($recoverySw.ElapsedMilliseconds -ge $retryWaitMs) {
                         $recoverySw.Restart()
-                        if (Try-RecoverAdbConnection) {
+                        $rec = Try-RecoverAdbConnection
+                        if ($rec.Ok) {
                             $stats.AdbOffline = $false
                             $adbOfflineNotified = $false
+                            $adbPortExhausted = $false
                             Emit-Log 'ADB 已重连，继续写入原全局日志文件...'
-                            $logcatProc = Start-LogcatProc ''
-                            $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+                            $logWrap = Start-LogcatProc ''
+                            $readTask = $logWrap.Proc.StandardOutput.ReadLineAsync()
+                        } elseif ($rec.PortExhausted) {
+                            $adbPortExhausted = $true
+                            $stats.NeedsIdleCleanup = $true
                         }
                     }
                 }
                 continue
             }
 
-            $pollIntervalMs = if ($adbWasOffline) { 500 } elseif ($currentPid -and $missCount -eq 0) { 300 } else { 150 }
-            if ($pollSw.ElapsedMilliseconds -ge $pollIntervalMs) {
-                $pollSw.Restart()
-                $probe = Get-TargetPidState $currentPid
-                if ($probe.State -eq 'Stopped' -or (Should-Stop)) { break }
-
-                if ($probe.State -eq 'AdbError') {
-                    $adbWasOffline = $true
-                    $stats.AdbOffline = $true
-                    if ($logcatProc) {
-                        Stop-LogcatProc $logcatProc
-                        $logcatProc = $null
-                        $readTask = $null
+            $gotProbeUpdate = $false
+            $probedPid = $null
+            $probeEnded = $false
+            if ($probeReadTask -and $probeReadTask.IsCompleted) {
+                try {
+                    $pBatch = 0
+                    while ($probeReadTask -and $probeReadTask.IsCompleted -and $pBatch -lt 50 -and -not (Should-Stop)) {
+                        $pLine = $probeReadTask.Result
+                        if ($null -eq $pLine) {
+                            $probeReadTask = $null
+                            $probeEnded = $true
+                            break
+                        }
+                        $trimmedP = $pLine.Trim()
+                        if ($trimmedP.StartsWith('PID:')) {
+                            $rawPid = $trimmedP.Substring(4).Trim()
+                            $probedPid = if ($rawPid -match '^\d+$') { $rawPid } else { $null }
+                            $gotProbeUpdate = $true
+                        }
+                        $pBatch++
+                        $probeReadTask = $probeWrap.Proc.StandardOutput.ReadLineAsync()
                     }
-                    if (-not $adbOfflineNotified) {
-                        Emit-Log ('ADB 连接异常/断开 (' + $probe.Error + ')，等待重连...')
-                        $adbOfflineNotified = $true
-                        $recoverySw.Restart()
-                    } elseif ($recoverySw.ElapsedMilliseconds -ge 1500) {
-                        $recoverySw.Restart()
-                        if (Try-RecoverAdbConnection) {
-                            $probe = Get-TargetPidState $currentPid
-                            if ($probe.State -eq 'Stopped' -or (Should-Stop)) { break }
+                } catch {
+                    $probeReadTask = $null
+                    $probeEnded = $true
+                }
+            }
+
+            if (-not $probeWrap -or $probeEnded -or -not $probeReadTask -or $probeWrap.Proc.HasExited) {
+                $probeErr = ''
+                if ($probeWrap) {
+                    $probeErr = Stop-TrackedAdbProc $probeWrap 'ProbePid'
+                    $probeWrap = $null
+                    $probeReadTask = $null
+                }
+                $logErr = ''
+                if ($logWrap) {
+                    $logErr = Stop-TrackedAdbProc $logWrap 'LogcatPid'
+                    $logWrap = $null
+                    $readTask = $null
+                }
+                $combinedErr = if ($probeErr) { $probeErr } else { $logErr }
+                if (Test-PortExhaustedText $combinedErr) {
+                    $adbPortExhausted = $true
+                    $stats.NeedsIdleCleanup = $true
+                }
+                $adbWasOffline = $true
+                $stats.AdbOffline = $true
+                $retryWaitMs = if ($adbPortExhausted) { 4000 } else { 1500 }
+                if (-not $adbOfflineNotified) {
+                    if ($adbPortExhausted) {
+                        $tw = Get-Bg5037TimeWaitCount
+                        Emit-Log ('ADB 端口 5037 连接受限 (TIME_WAIT: ' + $tw.Port5037 + ' / 总计: ' + $tw.Total + ')，暂停 4 秒等待端口释放并清理空闲客户端...')
+                    } else {
+                        $errLabel = if ($combinedErr) { $combinedErr } else { 'ADB 监听通道已关闭' }
+                        Emit-Log ('ADB 连接异常/断开 (' + $errLabel + ')，等待重连...')
+                    }
+                    $adbOfflineNotified = $true
+                    $recoverySw.Restart()
+                } elseif ($recoverySw.ElapsedMilliseconds -ge $retryWaitMs) {
+                    $recoverySw.Restart()
+                    $rec = Try-RecoverAdbConnection
+                    if ($rec.Ok) {
+                        $adbPortExhausted = $false
+                        $probeWrap = Start-PidProbeProc $(if ($currentPid) { $currentPid } else { '' })
+                        $probeReadTask = $probeWrap.Proc.StandardOutput.ReadLineAsync()
+                    } elseif ($rec.PortExhausted) {
+                        $adbPortExhausted = $true
+                        $stats.NeedsIdleCleanup = $true
+                    }
+                }
+                continue
+            }
+
+            if ($logWrap -and (-not $readTask -or $logWrap.Proc.HasExited)) {
+                $lErr = Stop-TrackedAdbProc $logWrap 'LogcatPid'
+                $logWrap = $null
+                $readTask = $null
+                if (Test-PortExhaustedText $lErr) {
+                    $stats.NeedsIdleCleanup = $true
+                    $logcatWaitMs = 4000
+                    $logcatRetrySw.Restart()
+                    $tw = Get-Bg5037TimeWaitCount
+                    Emit-Log ('logcat 端口 5037 连接受限 (TIME_WAIT: ' + $tw.Port5037 + ' / 总计: ' + $tw.Total + ')，4 秒后自动恢复...')
+                } else {
+                    $logcatWaitMs = 1000
+                    $logcatRetrySw.Restart()
+                }
+            }
+
+            if (-not $gotProbeUpdate) { continue }
+
+            $justReconnected = $adbWasOffline
+            $adbWasOffline = $false
+            $adbOfflineNotified = $false
+            $stats.AdbOffline = $false
+
+            if ($null -eq $probedPid) {
+                if ($justReconnected -and -not $currentPid) {
+                    Emit-Log 'ADB 已重连，当前目标应用未运行，等待启动...'
+                }
+                if ($currentPid) {
+                    $missCount++
+                    if ($missCount -ge 3) {
+                        Emit-Log ('检测到进程已退出 (原 PID: ' + $currentPid + ')，等待应用重启...')
+                        $currentPid = $null
+                        $stats.CurrentPid = $null
+                        $missCount = 0
+                        if ($logWrap) {
+                            $null = Stop-TrackedAdbProc $logWrap 'LogcatPid'
+                            $logWrap = $null
+                            $readTask = $null
                         }
                     }
-                    if ($probe.State -eq 'AdbError') { continue }
                 }
+                continue
+            }
 
-                $justReconnected = $adbWasOffline
-                $adbWasOffline = $false
-                $adbOfflineNotified = $false
-                $stats.AdbOffline = $false
-
-                if ($probe.State -eq 'NotRunning') {
-                    if ($justReconnected -and -not $currentPid) {
-                        Emit-Log 'ADB 已重连，当前目标应用未运行，等待启动...'
-                    }
-                    if ($currentPid) {
-                        $missCount++
-                        if ($missCount -ge 3) {
-                            Emit-Log ('检测到进程已退出 (原 PID: ' + $currentPid + ')，等待应用重启...')
-                            $currentPid = $null
-                            $stats.CurrentPid = $null
-                            $missCount = 0
-                            if ($logcatProc) {
-                                Stop-LogcatProc $logcatProc
-                                $logcatProc = $null
-                                $readTask = $null
-                            }
-                        }
-                    }
-                    continue
+            $missCount = 0
+            if ($probedPid -ne $currentPid) {
+                if ($logWrap) {
+                    $null = Stop-TrackedAdbProc $logWrap 'LogcatPid'
+                    $logWrap = $null
+                    $readTask = $null
                 }
-
-                $missCount = 0
-                $latestPid = $probe.Pid
-                if ($latestPid -ne $currentPid) {
-                    if ($logcatProc) {
-                        Stop-LogcatProc $logcatProc
-                        $logcatProc = $null
-                        $readTask = $null
-                    }
-                    $currentPid = $latestPid
-                    $stats.CurrentPid = $currentPid
-                    if ($hasCapturedOnce) {
-                        $prefix = if ($justReconnected) { 'ADB 已重连并检测到应用新进程 (新 PID: ' } else { '检测到应用重新启动 (新 PID: ' }
-                        Emit-Log ($prefix + $currentPid + ')，继续写入原日志文件...')
-                    } else {
-                        Emit-Log ('检测到应用已启动 (PID: ' + $currentPid + ')，开始写入日志...')
-                        $hasCapturedOnce = $true
-                    }
-                    $logcatProc = Start-LogcatProc $currentPid
-                    $readTask = $logcatProc.StandardOutput.ReadLineAsync()
-                } elseif (-not $logcatProc -or $logcatProc.HasExited) {
-                    if ($logcatProc) {
-                        Stop-LogcatProc $logcatProc
-                        $logcatProc = $null
-                        $readTask = $null
-                    }
-                    $msg = if ($justReconnected) {
-                        'ADB 已重连，恢复日志抓包 (PID: ' + $currentPid + ')，继续写入原日志文件...'
-                    } else {
-                        '日志连接已恢复 (PID: ' + $currentPid + ')，继续写入原日志文件...'
-                    }
-                    Emit-Log $msg
-                    $logcatProc = Start-LogcatProc $currentPid
-                    $readTask = $logcatProc.StandardOutput.ReadLineAsync()
+                $currentPid = $probedPid
+                $stats.CurrentPid = $currentPid
+                if ($hasCapturedOnce) {
+                    $prefix = if ($justReconnected) { 'ADB 已重连并检测到应用新进程 (新 PID: ' } else { '检测到应用重新启动 (新 PID: ' }
+                    Emit-Log ($prefix + $currentPid + ')，继续写入原日志文件...')
+                } else {
+                    Emit-Log ('检测到应用已启动 (PID: ' + $currentPid + ')，开始写入日志...')
+                    $hasCapturedOnce = $true
                 }
+                $logWrap = Start-LogcatProc $currentPid
+                $readTask = $logWrap.Proc.StandardOutput.ReadLineAsync()
+                $logcatWaitMs = 0
+            } elseif (-not $logWrap -and $logcatRetrySw.ElapsedMilliseconds -ge $logcatWaitMs) {
+                $msg = if ($justReconnected) {
+                    'ADB 已重连，恢复日志抓包 (PID: ' + $currentPid + ')，继续写入原日志文件...'
+                } else {
+                    '日志连接已恢复 (PID: ' + $currentPid + ')，继续写入原日志文件...'
+                }
+                Emit-Log $msg
+                $logWrap = Start-LogcatProc $currentPid
+                $readTask = $logWrap.Proc.StandardOutput.ReadLineAsync()
+                $logcatWaitMs = 0
             }
         }
     } finally {
-        Stop-LogcatProc $logcatProc
+        $null = Stop-TrackedAdbProc $logWrap 'LogcatPid'
+        $null = Stop-TrackedAdbProc $probeWrap 'ProbePid'
         try { if ($writer) { $writer.Flush(); $writer.Dispose() } } catch {}
         try { if ($fs) { $fs.Dispose() } } catch {}
     }
@@ -4407,9 +4853,12 @@ function Start-BackgroundLogSession {
     $stopFlag = [hashtable]::Synchronized(@{ Value = $false })
     $logQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     $stats = [hashtable]::Synchronized(@{
-        Lines      = 0
-        CurrentPid = $InitialPid
-        AdbOffline = $false
+        Lines            = 0
+        CurrentPid       = $InitialPid
+        AdbOffline       = $false
+        ProbePid         = 0
+        LogcatPid        = 0
+        NeedsIdleCleanup = $false
     })
 
     $rs = [runspacefactory]::CreateRunspace()
@@ -4435,6 +4884,13 @@ function Start-BackgroundLogSession {
             $sender.Stop()
             if ($script:uiTimers) { [void]$script:uiTimers.Remove($sender) }
             return
+        }
+        if ($sess.Stats -and $sess.Stats.NeedsIdleCleanup) {
+            $sess.Stats.NeedsIdleCleanup = $false
+            $killed = Clear-IdleAdbClients
+            if ($killed -gt 0 -and $sess.LogQueue) {
+                $sess.LogQueue.Enqueue('[' + (Get-Date -Format 'HH:mm:ss') + '] 已清理空闲 adb 客户端进程 ' + $killed + ' 个以释放端口资源。')
+            }
         }
         Drain-SessionLogQueue $sess
         Update-LogHeaderHint
@@ -5240,6 +5696,11 @@ if ($btnToggleTheme) {
 # 初始化加载
 if (Test-IsProcessElevated) {
     Log '当前工具以管理员权限运行；镜像窗口将自动通过标准桌面权限启动，以保留 APK 拖放安装。'
+}
+Ensure-AdbServerReady
+$twStart = Get-TimeWaitStats
+if ($twStart.Adb5037TimeWait -gt 200) {
+    Log ('[端口状态] 当前检测到 ' + $twStart.Adb5037TimeWait + ' 个 5037 端口 TIME_WAIT 连接（总 TIME_WAIT: ' + $twStart.TotalTimeWait + '），已启用长连接监听模式保护端口池。')
 }
 Refresh-DeviceList
 Start-DeviceMonitor
